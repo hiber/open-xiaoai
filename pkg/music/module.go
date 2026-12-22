@@ -809,12 +809,21 @@ func (m *Module) handleLXPlay(keyword string) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 在线搜歌/取直链通常耗时 1~3 秒，提前并发打断原生小爱，避免云端在搜歌期间抢先开口。
+	abortDone := make(chan struct{})
+	go func() {
+		defer close(abortDone)
+		m.maybeAbortXiaoAI()
+	}()
+
 	track, err := m.lx.Resolve(ctx, keyword)
 	if err != nil {
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索失败: keyword=%q err=%v", keyword, err)
 		return false
 	}
 	if track == nil || track.URL == "" {
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索未返回可播放 URL: keyword=%q", keyword)
 		return false
 	}
@@ -834,6 +843,7 @@ func (m *Module) handleLXPlay(keyword string) bool {
 			if item.DurationMs == 0 {
 				item.DurationMs = track.DurationMs
 			}
+			<-abortDone
 			m.maybeAbortXiaoAI()
 			_ = m.player.Speak(fmt.Sprintf("好的，已下载并播放%s", name))
 			m.player.SetExhaustedHandler(nil)
@@ -842,7 +852,7 @@ func (m *Module) handleLXPlay(keyword string) bool {
 		}
 		log.Printf("⚠️ [music/lx] 下载失败，改为在线播放: %s", name)
 	}
-	m.maybeAbortXiaoAI()
+	<-abortDone
 	_ = m.player.Speak(fmt.Sprintf("好的，当前播放的是在线歌曲%s", name))
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue([]SongItem{{
