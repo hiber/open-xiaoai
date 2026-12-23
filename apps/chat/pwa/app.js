@@ -4,14 +4,14 @@
     queue: [],
     queueIndex: -1,
     playlists: [],
-    currentPlaylist: null,
+    discoverCat: '全部',
   };
 
   const $ = (id) => document.getElementById(id);
   const audio = $('audio-el');
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/app/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
   let toastTimer = null;
@@ -21,6 +21,22 @@
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+  }
+
+  function fmtCount(n) {
+    if (!n) return '';
+    if (n >= 100000000) return (n / 100000000).toFixed(1) + '亿';
+    if (n >= 10000) return Math.round(n / 10000) + '万';
+    return String(n);
+  }
+
+  function shuffleCopy(arr) {
+    const out = arr.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
   }
 
   async function api(path, opts = {}) {
@@ -48,8 +64,8 @@
     $('app-screen').classList.remove('hidden');
     const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : '';
     $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
+    loadDiscover(state.discoverCat);
     loadPlaylists();
-    loadLocalInitial();
   }
 
   function esc(s) {
@@ -69,12 +85,12 @@
 
   function playLocalQueue(tracks, index) {
     if (!tracks || !tracks.length) return;
-    state.queue = tracks;
-    state.queueIndex = Math.max(0, Math.min(index, tracks.length - 1));
+    state.queue = tracks.slice();
+    state.queueIndex = Math.max(0, Math.min(index, state.queue.length - 1));
     const t = state.queue[state.queueIndex];
     $('mini-player').classList.remove('hidden');
     $('mini-title').textContent = t.name;
-    $('mini-sub').textContent = `${t.singer || '未知歌手'} · ${t.source === 'local' ? '本地' : '302直连'}`;
+    $('mini-sub').textContent = `${t.singer || '未知歌手'} · ${state.queueIndex + 1}/${state.queue.length}`;
     audio.src = streamURL(t);
     audio.play().catch((e) => toast('播放启动失败: ' + e.message));
     $('mini-toggle').textContent = '⏸';
@@ -112,12 +128,13 @@
   };
 
   async function castToSpeaker(tracks, startIndex, announce) {
+    if (!tracks || !tracks.length) return toast('列表为空');
     try {
       await api('/api/v1/speaker/play', {
         method: 'POST',
         body: JSON.stringify({ tracks, start_index: startIndex, announce }),
       });
-      toast('已推送到小爱音箱播放');
+      toast(`已推送 ${tracks.length} 首到小爱音箱`);
     } catch (e) {
       toast(e.message);
     }
@@ -130,6 +147,28 @@
     } catch (e) {
       toast(e.message);
     }
+  }
+
+  function makePlayAllBar(tracks, announce, extraButtons = []) {
+    const bar = document.createElement('div');
+    bar.className = 'play-all-bar';
+    const bPlay = document.createElement('button');
+    bPlay.className = 'btn small primary';
+    bPlay.textContent = `▶️ 播放全部 (${tracks.length})`;
+    bPlay.onclick = () => playLocalQueue(tracks, 0);
+
+    const bShuffle = document.createElement('button');
+    bShuffle.className = 'btn small';
+    bShuffle.textContent = '🔀 随机';
+    bShuffle.onclick = () => playLocalQueue(shuffleCopy(tracks), 0);
+
+    const bCast = document.createElement('button');
+    bCast.className = 'btn small';
+    bCast.textContent = '🔊 小爱播全部';
+    bCast.onclick = () => castToSpeaker(tracks, 0, announce || '');
+
+    bar.append(bPlay, bShuffle, bCast, ...extraButtons);
+    return bar;
   }
 
   function renderTracks(container, tracks, opts = {}) {
@@ -147,7 +186,7 @@
           <div class="track-sub">${esc(t.singer || '未知歌手')} ${t.album ? '· ' + esc(t.album) : ''} <span class="badge">${esc(t.source || 'lx')}</span></div>
         </div>
         <div class="track-actions">
-          <button class="icon-btn primary" data-act="play" title="手机播放">▶️</button>
+          <button class="icon-btn primary" data-act="play" title="从此处播放列表">▶️</button>
           <button class="icon-btn" data-act="cast" title="推到小爱">🔊</button>
           ${opts.removeFav ? '<button class="icon-btn" data-act="unfav" title="取消收藏">💔</button>' : '<button class="icon-btn" data-act="fav" title="收藏">❤️</button>'}
         </div>
@@ -166,27 +205,149 @@
     });
   }
 
-  // --- Search ---
-  async function loadLocalInitial() {
-    try {
-      const d = await api('/api/v1/local');
-      if (d.tracks && d.tracks.length) {
-        const box = $('search-results');
-        box.innerHTML = '<div class="muted small" style="margin-bottom:8px">OneCloud 本地曲库</div><div id="local-box"></div>';
-        renderTracks($('local-box'), d.tracks);
-      }
-    } catch {}
+  // --- Discover (Charts + Featured Playlists) ---
+  function showDiscoverHome() {
+    $('discover-detail').classList.add('hidden');
+    $('search-results').classList.add('hidden');
+    $('discover-home').classList.remove('hidden');
   }
+
+  async function loadDiscover(cat) {
+    state.discoverCat = cat || '全部';
+    const chartsEl = $('discover-charts');
+    const featEl = $('discover-featured');
+    if (!chartsEl.children.length) chartsEl.innerHTML = '<div class="muted small">加载榜单中...</div>';
+    featEl.innerHTML = '<div class="muted small">加载精选歌单中...</div>';
+    try {
+      const d = await api(`/api/v1/discover?cat=${encodeURIComponent(state.discoverCat)}`);
+      // Categories
+      const catsEl = $('discover-cats');
+      catsEl.innerHTML = '';
+      (d.categories || []).forEach((c) => {
+        const b = document.createElement('button');
+        b.className = 'pill' + (c === state.discoverCat ? ' active' : '');
+        b.textContent = c;
+        b.onclick = () => loadDiscover(c);
+        catsEl.appendChild(b);
+      });
+
+      // Charts
+      chartsEl.innerHTML = '';
+      (d.charts || []).forEach((item) => {
+        const card = document.createElement('div');
+        card.className = 'chart-card';
+        card.innerHTML = `
+          <div class="cover-wrap">
+            <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
+            ${item.subtitle ? `<span class="cover-pill">${esc(item.subtitle)}</span>` : ''}
+          </div>
+          <div class="card-title">${esc(item.name)}</div>
+        `;
+        card.onclick = () => openDiscoverPlaylist(item.id);
+        chartsEl.appendChild(card);
+      });
+
+      // Featured
+      featEl.innerHTML = '';
+      (d.featured || []).forEach((item) => {
+        const card = document.createElement('div');
+        card.className = 'feat-card';
+        card.innerHTML = `
+          <div class="cover-wrap">
+            <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
+            ${item.play_count ? `<span class="cover-pill">▶ ${fmtCount(item.play_count)}</span>` : ''}
+          </div>
+          <div class="card-title">${esc(item.name)}</div>
+        `;
+        card.onclick = () => openDiscoverPlaylist(item.id);
+        featEl.appendChild(card);
+      });
+    } catch (e) {
+      featEl.innerHTML = `<div class="card error-text">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function openDiscoverPlaylist(id) {
+    $('discover-home').classList.add('hidden');
+    $('search-results').classList.add('hidden');
+    const detail = $('discover-detail');
+    detail.classList.remove('hidden');
+    detail.innerHTML = '<div class="card muted small">正在拉取歌单曲目...</div>';
+    try {
+      const d = await api(`/api/v1/discover/playlist/${encodeURIComponent(id)}`);
+      const pl = d.playlist;
+      const tracks = d.tracks || [];
+      detail.innerHTML = '';
+
+      const head = document.createElement('div');
+      head.className = 'section-head';
+      head.innerHTML = `<button class="btn small" id="btn-back-disc">← 返回发现</button><span class="muted small">共 ${tracks.length} 首</span>`;
+      detail.appendChild(head);
+      $('btn-back-disc').onclick = showDiscoverHome;
+
+      const hero = document.createElement('div');
+      hero.className = 'detail-hero';
+      hero.innerHTML = `
+        <img class="detail-cover" src="${esc(pl.cover_url)}" alt="" />
+        <div class="detail-info">
+          <div class="detail-title">${esc(pl.name)}</div>
+          <div class="muted small">${esc((pl.description || '网易云官方歌单/榜单').slice(0, 70))}</div>
+        </div>
+      `;
+      detail.appendChild(hero);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'btn small';
+      saveBtn.textContent = '📥 存为歌单';
+      saveBtn.onclick = async () => {
+        toast('正在保存到我的歌单...');
+        try {
+          await api('/api/v1/import/netease/playlist', {
+            method: 'POST',
+            body: JSON.stringify({ playlist_id: String(pl.id), target: 'playlist' }),
+          });
+          toast(`已保存「${pl.name}」，小爱可直接语音点播`);
+          loadPlaylists();
+        } catch (err) { toast(err.message); }
+      };
+      detail.appendChild(makePlayAllBar(tracks, `好的，开始播放${pl.name}`, [saveBtn]));
+
+      const listBox = document.createElement('div');
+      detail.appendChild(listBox);
+      renderTracks(listBox, tracks);
+    } catch (e) {
+      detail.innerHTML = `<div class="section-head"><button class="btn small" id="btn-back-disc">← 返回发现</button></div><div class="card error-text">${esc(e.message)}</div>`;
+      $('btn-back-disc').onclick = showDiscoverHome;
+    }
+  }
+
+  // --- Search ---
+  $('search-input').addEventListener('input', () => {
+    if (!$('search-input').value.trim()) showDiscoverHome();
+  });
 
   $('search-form').onsubmit = async (e) => {
     e.preventDefault();
     const q = $('search-input').value.trim();
-    if (!q) return loadLocalInitial();
+    if (!q) return showDiscoverHome();
+    $('discover-home').classList.add('hidden');
+    $('discover-detail').classList.add('hidden');
     const box = $('search-results');
+    box.classList.remove('hidden');
     box.innerHTML = '<div class="card muted small">搜索中...</div>';
     try {
       const d = await api(`/api/v1/search?q=${encodeURIComponent(q)}`);
       box.innerHTML = '';
+      const backBar = document.createElement('div');
+      backBar.className = 'section-head';
+      backBar.innerHTML = `<button class="btn small" id="btn-clear-search">← 返回发现</button><span class="muted small">“${esc(q)}”</span>`;
+      box.appendChild(backBar);
+      $('btn-clear-search').onclick = () => { $('search-input').value = ''; showDiscoverHome(); };
+
+      const combined = [...(d.local || []), ...(d.online || [])];
+      if (combined.length) {
+        box.appendChild(makePlayAllBar(combined, `好的，播放${q}搜索结果`));
+      }
       if (d.local && d.local.length) {
         const h = document.createElement('div');
         h.className = 'muted small'; h.style.margin = '4px 0 8px'; h.textContent = `本地曲库 (${d.local.length})`;
@@ -246,13 +407,13 @@
         <div class="section-head">
           <button class="btn small" id="btn-back-pl">← 返回</button>
           <h3>❤️ 我的收藏 (${tracks.length})</h3>
-          <button class="btn small primary" id="btn-cast-all">🔊 推小爱</button>
         </div>
-        <div id="pl-tracks-box"></div>
       `;
       $('btn-back-pl').onclick = loadPlaylists;
-      $('btn-cast-all').onclick = () => castToSpeaker(tracks, 0, `好的，播放我的收藏，共${tracks.length}首歌`);
-      renderTracks($('pl-tracks-box'), tracks, { removeFav: true });
+      if (tracks.length) detail.appendChild(makePlayAllBar(tracks, `好的，播放我的收藏，共${tracks.length}首歌`));
+      const listBox = document.createElement('div');
+      detail.appendChild(listBox);
+      renderTracks(listBox, tracks, { removeFav: true });
     } catch (e) {
       toast(e.message);
     }
@@ -273,14 +434,11 @@
           <h3>${esc(pl.name)} (${tracks.length})</h3>
           <div style="display:flex;gap:6px">
             ${pl.source_type === 'wy' ? '<button class="btn small" id="btn-sync-pl">🔄 同步</button>' : ''}
-            <button class="btn small primary" id="btn-cast-all">🔊 推小爱</button>
             <button class="btn small danger" id="btn-del-pl">删</button>
           </div>
         </div>
-        <div id="pl-tracks-box"></div>
       `;
       $('btn-back-pl').onclick = loadPlaylists;
-      $('btn-cast-all').onclick = () => castToSpeaker(tracks, 0, `好的，播放歌单${pl.name}`);
       $('btn-del-pl').onclick = async () => {
         if (!confirm(`确定删除歌单「${pl.name}」？`)) return;
         await api(`/api/v1/playlists/${id}`, { method: 'DELETE' });
@@ -296,7 +454,10 @@
           openPlaylistDetail(id);
         } catch (e) { toast(e.message); }
       };
-      renderTracks($('pl-tracks-box'), tracks);
+      if (tracks.length) detail.appendChild(makePlayAllBar(tracks, `好的，播放歌单${pl.name}`));
+      const listBox = document.createElement('div');
+      detail.appendChild(listBox);
+      renderTracks(listBox, tracks);
     } catch (e) {
       toast(e.message);
     }
@@ -315,6 +476,8 @@
   // --- History ---
   async function loadHistory() {
     const box = $('history-list');
+    const act = $('history-actions');
+    act.innerHTML = '';
     box.innerHTML = '<div class="card muted small">加载中...</div>';
     try {
       const d = await api('/api/v1/history');
@@ -325,6 +488,7 @@
         return;
       }
       const tracks = items.map((i) => i.track);
+      act.appendChild(makePlayAllBar(tracks, '好的，播放最近听过的歌曲'));
       items.forEach((it, idx) => {
         const t = it.track;
         const row = document.createElement('div');

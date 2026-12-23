@@ -53,6 +53,12 @@ func startServer(ctx context.Context, app *appRuntime) error {
 		pwa.registerRoutes(mux)
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if pwa := app.PWAServer(); pwa != nil {
+				pwa.serveStatic(w, r)
+				return
+			}
+		}
 		if !authorizeAppRequest(app, w, r) {
 			return
 		}

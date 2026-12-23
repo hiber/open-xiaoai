@@ -260,10 +260,126 @@ func FetchWYPlaylistDetail(ctx context.Context, playlistIDOrURL, cookie string) 
 		ID:          strconv.FormatInt(resp.Playlist.ID, 10),
 		Name:        strings.TrimSpace(resp.Playlist.Name),
 		Description: strings.TrimSpace(resp.Playlist.Description),
-		CoverImgURL: resp.Playlist.CoverImgURL,
+		CoverImgURL: normalizeWYCover(resp.Playlist.CoverImgURL),
 		TrackCount:  len(ordered),
 		Tracks:      ordered,
 	}, nil
+}
+
+// WYDiscoverItem 发现页榜单或精选歌单卡片项。
+type WYDiscoverItem struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	CoverURL   string `json:"cover_url"`
+	Subtitle   string `json:"subtitle,omitempty"`
+	PlayCount  int64  `json:"play_count,omitempty"`
+	TrackCount int    `json:"track_count,omitempty"`
+}
+
+func normalizeWYCover(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "http://") {
+		u = "https://" + strings.TrimPrefix(u, "http://")
+	}
+	if !strings.Contains(u, "param=") {
+		sep := "?"
+		if strings.Contains(u, "?") {
+			sep = "&"
+		}
+		u += sep + "param=300y300"
+	}
+	return u
+}
+
+// FetchWYToplists 拉取网易云官方榜单列表（免登录）。
+func FetchWYToplists(ctx context.Context, limit int) ([]WYDiscoverItem, error) {
+	if limit <= 0 || limit > 30 {
+		limit = 12
+	}
+	var resp struct {
+		Code int `json:"code"`
+		List []struct {
+			ID              int64  `json:"id"`
+			Name            string `json:"name"`
+			CoverImgURL     string `json:"coverImgUrl"`
+			UpdateFrequency string `json:"updateFrequency"`
+			PlayCount       int64  `json:"playCount"`
+			TrackCount      int    `json:"trackCount"`
+		} `json:"list"`
+	}
+	if err := nativeDo(ctx, "GET", "https://music.163.com/api/toplist", nil, wyHeaders(""), &resp); err != nil {
+		return nil, fmt.Errorf("拉取官方榜单失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("官方榜单返回异常: %d", resp.Code)
+	}
+	out := make([]WYDiscoverItem, 0, min(len(resp.List), limit))
+	for _, x := range resp.List {
+		if x.ID == 0 || strings.TrimSpace(x.Name) == "" {
+			continue
+		}
+		out = append(out, WYDiscoverItem{
+			ID:         strconv.FormatInt(x.ID, 10),
+			Name:       strings.TrimSpace(x.Name),
+			CoverURL:   normalizeWYCover(x.CoverImgURL),
+			Subtitle:   strings.TrimSpace(x.UpdateFrequency),
+			PlayCount:  x.PlayCount,
+			TrackCount: x.TrackCount,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// FetchWYFeaturedPlaylists 按分类拉取网易云热门精选歌单（免登录）。
+func FetchWYFeaturedPlaylists(ctx context.Context, cat string, limit int) ([]WYDiscoverItem, error) {
+	cat = strings.TrimSpace(cat)
+	if cat == "" {
+		cat = "全部"
+	}
+	if limit <= 0 || limit > 30 {
+		limit = 12
+	}
+	u := fmt.Sprintf("https://music.163.com/api/playlist/list?cat=%s&order=hot&limit=%d&offset=0", url.QueryEscape(cat), limit)
+	var resp struct {
+		Code      int `json:"code"`
+		Playlists []struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			CoverImgURL string `json:"coverImgUrl"`
+			PlayCount   int64  `json:"playCount"`
+			TrackCount  int    `json:"trackCount"`
+			Creator     struct {
+				Nickname string `json:"nickname"`
+			} `json:"creator"`
+		} `json:"playlists"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return nil, fmt.Errorf("拉取精选歌单失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("精选歌单返回异常: %d", resp.Code)
+	}
+	out := make([]WYDiscoverItem, 0, len(resp.Playlists))
+	for _, x := range resp.Playlists {
+		if x.ID == 0 || strings.TrimSpace(x.Name) == "" {
+			continue
+		}
+		out = append(out, WYDiscoverItem{
+			ID:         strconv.FormatInt(x.ID, 10),
+			Name:       strings.TrimSpace(x.Name),
+			CoverURL:   normalizeWYCover(x.CoverImgURL),
+			Subtitle:   strings.TrimSpace(x.Creator.Nickname),
+			PlayCount:  x.PlayCount,
+			TrackCount: x.TrackCount,
+		})
+	}
+	return out, nil
 }
 
 func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {

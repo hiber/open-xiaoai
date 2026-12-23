@@ -1,5 +1,5 @@
-const CACHE = 'xiaoai-music-pwa-v1';
-const ASSETS = ['/app/', '/app/index.html', '/app/style.css', '/app/app.js', '/app/icon.svg', '/app/manifest.webmanifest'];
+const CACHE = 'xiaoai-music-pwa-v2';
+const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
@@ -14,6 +14,6 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/admin')) return;
   e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
 });

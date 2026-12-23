@@ -48,7 +48,7 @@ func main() {
 		log.Printf("   请求日志: %s", cfg.RequestLog.LogFile())
 	}
 	if cfg.PWA.IsEnabled() {
-		log.Printf("   音乐 PWA: http://%s:%d/app/", cfg.Server.Host, cfg.Server.Port)
+		log.Printf("   音乐 PWA: http://%s:%d/", cfg.Server.Host, cfg.Server.Port)
 	}
 	log.Printf("   管理页: http://%s:%d/admin", cfg.Server.Host, cfg.Server.Port)
 

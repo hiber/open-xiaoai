@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lxgo "github.com/cxjava/open-xiaoai/pkg/lx-go"
@@ -25,37 +26,63 @@ var pwaFS embed.FS
 const (
 	pwaSessionCookieName = "xiaoai_hub_session"
 	pwaSessionTTL        = 30 * 24 * time.Hour
+	discoverCacheTTL     = 10 * time.Minute
 )
 
+type discoverCacheEntry struct {
+	data      any
+	expiresAt time.Time
+}
+
 type pwaServer struct {
-	app    *appRuntime
-	store  *MusicStore
-	secret string
+	app           *appRuntime
+	store         *MusicStore
+	secret        string
+	staticHandler http.Handler
+
+	cacheMu       sync.RWMutex
+	discoverCache map[string]discoverCacheEntry
 }
 
 func newPWAServer(app *appRuntime, store *MusicStore, secret string) *pwaServer {
+	var staticHandler http.Handler
+	if sub, err := fs.Sub(pwaFS, "pwa"); err == nil {
+		staticHandler = http.FileServer(http.FS(sub))
+	}
 	return &pwaServer{
-		app:    app,
-		store:  store,
-		secret: secret,
+		app:           app,
+		store:         store,
+		secret:        secret,
+		staticHandler: staticHandler,
+		discoverCache: make(map[string]discoverCacheEntry),
 	}
 }
 
-func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
-	// 静态 PWA 页面挂载在 /app/
-	sub, err := fs.Sub(pwaFS, "pwa")
-	if err == nil {
-		fileServer := http.FileServer(http.FS(sub))
-		mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/app/", http.StatusMovedPermanently)
-		})
-		mux.Handle("/app/", http.StripPrefix("/app/", fileServer))
+func (p *pwaServer) serveStatic(w http.ResponseWriter, r *http.Request) {
+	if p == nil || p.staticHandler == nil {
+		http.NotFound(w, r)
+		return
 	}
+	p.staticHandler.ServeHTTP(w, r)
+}
+
+func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
+	// 旧入口 /app 301 重定向到根路径 /
+	mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusMovedPermanently)
+	})
+	mux.HandleFunc("/app/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusMovedPermanently)
+	})
 
 	// 认证接口
 	mux.HandleFunc("/api/v1/auth/login", p.handleLogin)
 	mux.HandleFunc("/api/v1/auth/logout", p.handleLogout)
 	mux.HandleFunc("/api/v1/auth/me", p.withAuth(p.handleMe))
+
+	// 发现页（官方榜单 + 精选歌单 + 歌单曲目预览）
+	mux.HandleFunc("/api/v1/discover", p.withAuth(p.handleDiscover))
+	mux.HandleFunc("/api/v1/discover/playlist/", p.withAuth(p.handleDiscoverPlaylist))
 
 	// 搜索与本地曲库
 	mux.HandleFunc("/api/v1/search", p.withAuth(p.handleSearch))
@@ -182,6 +209,120 @@ func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
 
 func (p *pwaServer) handleMe(w http.ResponseWriter, _ *http.Request, u *HubUser) {
 	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+// --- Discover (Charts & Featured Playlists) ---
+
+func (p *pwaServer) getDiscoverCache(key string) (any, bool) {
+	p.cacheMu.RLock()
+	defer p.cacheMu.RUnlock()
+	ent, ok := p.discoverCache[key]
+	if !ok || time.Now().After(ent.expiresAt) {
+		return nil, false
+	}
+	return ent.data, true
+}
+
+func (p *pwaServer) setDiscoverCache(key string, data any) {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	p.discoverCache[key] = discoverCacheEntry{
+		data:      data,
+		expiresAt: time.Now().Add(discoverCacheTTL),
+	}
+}
+
+func (p *pwaServer) handleDiscover(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	cat := strings.TrimSpace(r.URL.Query().Get("cat"))
+	if cat == "" {
+		cat = "全部"
+	}
+	cacheKey := "discover:" + cat
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+
+	var (
+		charts   []lxgo.WYDiscoverItem
+		featured []lxgo.WYDiscoverItem
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if c, ok := p.getDiscoverCache("charts"); ok {
+			charts = c.([]lxgo.WYDiscoverItem)
+			return
+		}
+		if res, err := lxgo.FetchWYToplists(r.Context(), 10); err == nil {
+			charts = res
+			p.setDiscoverCache("charts", res)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if res, err := lxgo.FetchWYFeaturedPlaylists(r.Context(), cat, 12); err == nil {
+			featured = res
+		}
+	}()
+	wg.Wait()
+
+	if charts == nil {
+		charts = []lxgo.WYDiscoverItem{}
+	}
+	if featured == nil {
+		featured = []lxgo.WYDiscoverItem{}
+	}
+	payload := map[string]any{
+		"cat":        cat,
+		"categories": []string{"全部", "华语", "粤语", "欧美", "轻音乐", "民谣", "儿歌"},
+		"charts":     charts,
+		"featured":   featured,
+	}
+	if len(charts) > 0 || len(featured) > 0 {
+		p.setDiscoverCache(cacheKey, payload)
+	}
+	writePWAJSON(w, http.StatusOK, payload)
+}
+
+func (p *pwaServer) handleDiscoverPlaylist(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	pid := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/discover/playlist/"), "/")
+	if pid == "" {
+		writePWAError(w, http.StatusBadRequest, "缺少歌单 ID")
+		return
+	}
+	cacheKey := "discover_pl:" + pid
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+	detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), pid, "")
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	payload := map[string]any{
+		"playlist": map[string]any{
+			"id":          detail.ID,
+			"name":        detail.Name,
+			"description": detail.Description,
+			"cover_url":   detail.CoverImgURL,
+			"track_count": detail.TrackCount,
+			"source_type": "wy",
+		},
+		"tracks": wyTracksToHub(detail.Tracks),
+	}
+	p.setDiscoverCache(cacheKey, payload)
+	writePWAJSON(w, http.StatusOK, payload)
 }
 
 // --- Search & Local ---

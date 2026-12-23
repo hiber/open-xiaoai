@@ -7,16 +7,16 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="家庭音乐" />
   <meta name="theme-color" content="#0d1117" />
-  <link rel="manifest" href="/app/manifest.webmanifest" />
-  <link rel="apple-touch-icon" href="/app/icon.svg" />
-  <link rel="icon" href="/app/icon.svg" />
-  <link rel="stylesheet" href="/app/style.css" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/style.css" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
   <div id="login-screen" class="screen hidden">
     <div class="login-card">
-      <img src="/app/icon.svg" class="login-logo" alt="logo" />
+      <img src="/icon.svg" class="login-logo" alt="logo" />
       <h1>小爱家庭音乐</h1>
       <p class="muted">与小爱音箱声纹共享歌单、收藏与历史</p>
       <form id="login-form">
@@ -41,13 +41,29 @@
     </header>
 
     <main id="main-content">
-      <!-- 搜索页 -->
-      <section id="tab-search" class="tab-panel">
+      <!-- 发现 / 搜索页 -->
+      <section id="tab-discover" class="tab-panel">
         <form id="search-form" class="search-bar">
           <input id="search-input" type="search" placeholder="搜索歌名、歌手（本地 + 在线）..." />
           <button type="submit" class="btn primary">搜索</button>
         </form>
-        <div id="search-results"></div>
+
+        <div id="discover-home">
+          <div class="section-head">
+            <h2>官方榜单</h2>
+            <span class="muted small">点击查看并整表播放</span>
+          </div>
+          <div id="discover-charts" class="h-scroll"></div>
+
+          <div class="section-head" style="margin-top:16px">
+            <h2>精选歌单</h2>
+          </div>
+          <div id="discover-cats" class="cat-pills"></div>
+          <div id="discover-featured" class="grid-cards"></div>
+        </div>
+
+        <div id="discover-detail" class="hidden"></div>
+        <div id="search-results" class="hidden"></div>
       </section>
 
       <!-- 歌单与收藏页 -->
@@ -66,6 +82,7 @@
           <h2>播放历史</h2>
           <button id="btn-refresh-history" class="btn small">刷新</button>
         </div>
+        <div id="history-actions"></div>
         <div id="history-list"></div>
       </section>
 
@@ -95,13 +112,13 @@
         <button id="mini-prev" class="icon-btn">⏮</button>
         <button id="mini-toggle" class="icon-btn primary">▶️</button>
         <button id="mini-next" class="icon-btn">⏭</button>
-        <button id="mini-cast" class="icon-btn" title="推到小爱音箱播放">🔊</button>
+        <button id="mini-cast" class="icon-btn" title="整表推到小爱音箱播放">🔊</button>
       </div>
       <audio id="audio-el" preload="none"></audio>
     </div>
 
     <nav class="tabbar">
-      <button class="tab-btn active" data-tab="search">🔍<span>搜索</span></button>
+      <button class="tab-btn active" data-tab="discover">✨<span>发现</span></button>
       <button class="tab-btn" data-tab="playlists">🎵<span>歌单</span></button>
       <button class="tab-btn" data-tab="history">🕘<span>历史</span></button>
       <button class="tab-btn" data-tab="speaker">🔊<span>小爱</span></button>
@@ -142,6 +159,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app/app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>
