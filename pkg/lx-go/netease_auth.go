@@ -60,6 +60,10 @@ func encryptWYEAPI(apiPath string, payload map[string]any) (string, error) {
 }
 
 func doWYEAPI(ctx context.Context, apiPath string, payload map[string]any) ([]byte, []*http.Cookie, error) {
+	return doWYEAPIWithCookie(ctx, apiPath, payload, "")
+}
+
+func doWYEAPIWithCookie(ctx context.Context, apiPath string, payload map[string]any, cookie string) ([]byte, []*http.Cookie, error) {
 	paramsHex, err := encryptWYEAPI(apiPath, payload)
 	if err != nil {
 		return nil, nil, err
@@ -74,14 +78,19 @@ func doWYEAPI(ctx context.Context, apiPath string, payload map[string]any) ([]by
 	req.Header.Set("Referer", "https://music.163.com/")
 	req.Header.Set("Origin", "https://music.163.com")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Cookie", "os=pc; appver=3.1.3.203419; osver=14.6.1; channel=netease")
+	baseCookie := "os=pc; appver=3.1.3.203419; osver=14.6.1; channel=netease"
+	if norm := NormalizeWYCookie(cookie); norm != "" {
+		req.Header.Set("Cookie", baseCookie+"; "+norm)
+	} else {
+		req.Header.Set("Cookie", baseCookie)
+	}
 
 	resp, err := nativeHTTPClient.Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -240,6 +249,238 @@ func FetchWYDailyRecommend(ctx context.Context, cookie string) ([]WYTrack, error
 		t.PicURL = normalizeWYCover(t.PicURL)
 		if t.Name != "" {
 			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// SetWYTrackLike 将网易云歌曲加入或移出「我喜欢的音乐」（红心收藏）。
+func SetWYTrackLike(ctx context.Context, cookie, trackID string, like bool) error {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" || strings.TrimSpace(cookie) == "" {
+		return fmt.Errorf("缺少网易云凭据或歌曲 ID")
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/radio/like", map[string]any{
+		"alg":     "itembased",
+		"trackId": trackID,
+		"like":    like,
+		"time":    "25",
+	}, cookie)
+	if err != nil {
+		return fmt.Errorf("同步网易云收藏失败: %w", err)
+	}
+	var resp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return fmt.Errorf("解析网易云收藏响应失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return fmt.Errorf("网易云收藏失败 (code=%d %s)", resp.Code, strings.TrimSpace(resp.Message))
+	}
+	return nil
+}
+
+// CreateWYPlaylist 在网易云新建歌单。
+func CreateWYPlaylist(ctx context.Context, cookie, name string, private bool) (*WYPlaylistSummary, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.TrimSpace(cookie) == "" {
+		return nil, fmt.Errorf("缺少歌单名或网易云凭据")
+	}
+	privacy := 0
+	if private {
+		privacy = 10
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/playlist/create", map[string]any{
+		"name":    name,
+		"privacy": privacy,
+		"type":    "NORMAL",
+	}, cookie)
+	if err != nil {
+		return nil, fmt.Errorf("网易云创建歌单失败: %w", err)
+	}
+	var resp struct {
+		Code     int   `json:"code"`
+		ID       int64 `json:"id"`
+		Playlist struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			CoverImgURL string `json:"coverImgUrl"`
+		} `json:"playlist"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("解析网易云创建歌单响应失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("网易云创建歌单失败 (code=%d %s)", resp.Code, strings.TrimSpace(resp.Message))
+	}
+	pid := resp.ID
+	if pid == 0 {
+		pid = resp.Playlist.ID
+	}
+	if pid == 0 {
+		return nil, fmt.Errorf("网易云未返回新建歌单 ID")
+	}
+	outName := strings.TrimSpace(resp.Playlist.Name)
+	if outName == "" {
+		outName = name
+	}
+	return &WYPlaylistSummary{
+		ID:          strconv.FormatInt(pid, 10),
+		Name:        outName,
+		CoverImgURL: normalizeWYCover(resp.Playlist.CoverImgURL),
+		IsCreated:   true,
+	}, nil
+}
+
+// DeleteWYPlaylist 删除网易云自建歌单。
+func DeleteWYPlaylist(ctx context.Context, cookie, playlistID string) error {
+	playlistID = ParseWYPlaylistID(playlistID)
+	if playlistID == "" || strings.TrimSpace(cookie) == "" {
+		return fmt.Errorf("缺少歌单 ID 或网易云凭据")
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/playlist/remove", map[string]any{
+		"ids": "[" + playlistID + "]",
+	}, cookie)
+	if err != nil {
+		return fmt.Errorf("网易云删除歌单失败: %w", err)
+	}
+	var resp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return fmt.Errorf("解析网易云删除歌单响应失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return fmt.Errorf("网易云删除歌单失败 (code=%d %s)", resp.Code, strings.TrimSpace(resp.Message))
+	}
+	return nil
+}
+
+// ManipulateWYPlaylistTracks 向网易云歌单添加或移除歌曲（op: "add" | "del"）。
+func ManipulateWYPlaylistTracks(ctx context.Context, cookie, op, playlistID string, trackIDs []string) error {
+	playlistID = ParseWYPlaylistID(playlistID)
+	if playlistID == "" || strings.TrimSpace(cookie) == "" || len(trackIDs) == 0 {
+		return fmt.Errorf("缺少网易云歌单参数")
+	}
+	idsJSON, err := json.Marshal(trackIDs)
+	if err != nil {
+		return err
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/playlist/manipulate/tracks", map[string]any{
+		"op":       op,
+		"pid":      playlistID,
+		"trackIds": string(idsJSON),
+		"imme":     "true",
+	}, cookie)
+	if err != nil {
+		return fmt.Errorf("同步网易云歌单曲目失败: %w", err)
+	}
+	var resp struct {
+		Code    int    `json:"code"`
+		Status  int    `json:"status"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return fmt.Errorf("解析网易云歌单曲目响应失败: %w", err)
+	}
+	// 502 表示歌曲已在歌单中（add 时视为成功）
+	if resp.Code != 200 && resp.Status != 200 && !(op == "add" && resp.Code == 502) {
+		return fmt.Errorf("同步网易云歌单曲目失败 (code=%d %s)", resp.Code, strings.TrimSpace(resp.Message))
+	}
+	return nil
+}
+
+// ScrobbleWYTrack 上报听歌打卡记录到网易云（计入「最近播放」与听歌排行）。
+func ScrobbleWYTrack(ctx context.Context, cookie, trackID, sourceID string, playSeconds int) error {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" || strings.TrimSpace(cookie) == "" {
+		return nil
+	}
+	if playSeconds <= 0 {
+		playSeconds = 60
+	}
+	logItem := []map[string]any{{
+		"action": "play",
+		"json": map[string]any{
+			"download": 0,
+			"end":      "playend",
+			"id":       trackID,
+			"sourceId": sourceID,
+			"time":     playSeconds,
+			"type":     "song",
+			"wifi":     0,
+		},
+	}}
+	logsJSON, err := json.Marshal(logItem)
+	if err != nil {
+		return err
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/feedback/weblog", map[string]any{
+		"logs": string(logsJSON),
+	}, cookie)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return err
+	}
+	if resp.Code != 200 {
+		return fmt.Errorf("scrobble code=%d", resp.Code)
+	}
+	return nil
+}
+
+// WYRecentSongItem 网易云「最近播放」单曲条目。
+type WYRecentSongItem struct {
+	Track    WYTrack
+	PlayedAt int64 // Unix 毫秒时间戳
+}
+
+// FetchWYRecentSongs 拉取网易云「最近播放」单曲列表。
+func FetchWYRecentSongs(ctx context.Context, cookie string, limit int) ([]WYRecentSongItem, error) {
+	if strings.TrimSpace(cookie) == "" {
+		return nil, fmt.Errorf("缺少网易云凭据")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	body, _, err := doWYEAPIWithCookie(ctx, "/api/play-record/song/list", map[string]any{
+		"limit": limit,
+	}, cookie)
+	if err != nil {
+		return nil, fmt.Errorf("拉取网易云最近播放失败: %w", err)
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			List []struct {
+				PlayTime int64      `json:"playTime"`
+				Data     wyRawTrack `json:"data"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("解析网易云最近播放失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("网易云最近播放返回异常 (code=%d)", resp.Code)
+	}
+	out := make([]WYRecentSongItem, 0, len(resp.Data.List))
+	for _, it := range resp.Data.List {
+		if it.Data.ID == 0 {
+			continue
+		}
+		t := convertWYTrack(it.Data)
+		t.PicURL = normalizeWYCover(t.PicURL)
+		if t.Name != "" {
+			out = append(out, WYRecentSongItem{Track: t, PlayedAt: it.PlayTime})
 		}
 	}
 	return out, nil

@@ -159,8 +159,10 @@
 
   function renderUserBadge() {
     if (!state.user) return;
+    const roleTag = state.user.role === 'admin' ? '[管理员] ' : '';
     const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : ' · 点此设声纹';
-    $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
+    $('user-badge').textContent = `${roleTag}${state.user.display_name} (${state.user.username})${vp}`;
+    $('btn-open-admin').classList.toggle('hidden', state.user.role !== 'admin');
   }
 
   function showApp() {
@@ -247,8 +249,8 @@
 
   async function addFavorite(track) {
     try {
-      await api('/api/v1/favorites', { method: 'POST', body: JSON.stringify(track) });
-      toast(`已收藏：${track.name}`);
+      const d = await api('/api/v1/favorites', { method: 'POST', body: JSON.stringify(track) });
+      toast(d.cloud_synced ? `❤️ 已收藏并同步到网易云：${track.name}` : `❤️ 已收藏：${track.name}`);
     } catch (e) {
       toast(e.message);
     }
@@ -572,20 +574,32 @@
     const name = prompt('输入新歌单名称：');
     if (!name || !name.trim()) return;
     try {
-      await api('/api/v1/playlists', { method: 'POST', body: JSON.stringify({ name: name.trim(), visibility: 'family' }) });
-      toast('创建成功');
+      const d = await api('/api/v1/playlists', { method: 'POST', body: JSON.stringify({ name: name.trim(), visibility: 'family' }) });
+      toast(d.cloud_synced ? '已在网易云创建歌单' : '创建成功');
+      loadPlaylists();
+    } catch (e) { toast(e.message); }
+  };
+
+  $('btn-sync-all-pl').onclick = async () => {
+    toast('正在从网易云同步歌单与收藏...');
+    try {
+      await Promise.all([
+        api('/api/v1/playlists?refresh=1'),
+        api('/api/v1/favorites?refresh=1'),
+      ]);
+      toast('同步完成');
       loadPlaylists();
     } catch (e) { toast(e.message); }
   };
 
   // --- History ---
-  async function loadHistory() {
+  async function loadHistory(refresh = false) {
     const box = $('history-list');
     const act = $('history-actions');
     act.innerHTML = '';
     box.innerHTML = '<div class="card muted small">加载中...</div>';
     try {
-      const d = await api('/api/v1/history');
+      const d = await api(refresh ? '/api/v1/history?refresh=1' : '/api/v1/history');
       const items = d.items || [];
       box.innerHTML = '';
       if (!items.length) {
@@ -615,7 +629,7 @@
       });
     } catch (e) { toast(e.message); }
   }
-  $('btn-refresh-history').onclick = loadHistory;
+  $('btn-refresh-history').onclick = () => loadHistory(true);
 
   // --- Speaker Remote ---
   async function loadSpeakerStatus() {
@@ -942,7 +956,128 @@
   $('btn-logout').onclick = async () => {
     await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
     state.user = null;
+    $('btn-open-admin').classList.add('hidden');
     showLogin();
+  };
+
+  // --- Admin Panel (admin role only) ---
+  function switchAdminTab(tab) {
+    ['cfg', 'tts', 'users', 'pwd'].forEach((t) => {
+      $(`adm-pane-${t}`).classList.toggle('hidden', t !== tab);
+      $(`adm-tab-${t}`).classList.toggle('primary', t === tab);
+    });
+    if (tab === 'cfg') loadAdminConfig();
+    if (tab === 'users') loadAdminUsers();
+  }
+
+  async function loadAdminConfig() {
+    $('adm-cfg-msg').textContent = '';
+    try {
+      const d = await api('/admin/api/config');
+      $('adm-cfg-path').textContent = `配置文件：${d.path || 'config.yaml'}`;
+      $('adm-cfg-text').value = d.content || '';
+    } catch (e) {
+      $('adm-cfg-msg').textContent = '读取失败: ' + e.message;
+    }
+  }
+
+  async function loadAdminUsers() {
+    const box = $('adm-users-list');
+    box.innerHTML = '<div class="card muted small">加载成员列表...</div>';
+    try {
+      const d = await api('/api/v1/admin/users');
+      const users = d.users || [];
+      box.innerHTML = '';
+      users.forEach((u) => {
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        const wy = u.wy_uid ? `网易云: ${esc(u.wy_nickname)} (${esc(u.wy_uid)})` : '未绑定网易云';
+        const badge = u.role === 'admin' ? '<span class="badge">管理员/公共</span>' : '<span class="badge">成员</span>';
+        row.innerHTML = `
+          <div class="track-meta">
+            <div class="track-name">${esc(u.display_name)} (${esc(u.username)}) ${badge}</div>
+            <div class="track-sub">${wy} · 声纹: ${esc(u.voiceprint_name || '未设置')}</div>
+          </div>
+          <div class="track-actions">
+            <button class="btn small" data-edit-u="${u.id}">编辑</button>
+          </div>
+        `;
+        row.querySelector('[data-edit-u]').onclick = async () => {
+          const dn = prompt(`修改「${u.username}」显示名：`, u.display_name || '');
+          if (dn === null) return;
+          const vp = prompt(`修改「${u.username}」小爱声纹昵称（留空取消）：`, u.voiceprint_name || '');
+          if (vp === null) return;
+          try {
+            await api(`/api/v1/admin/users/${u.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ display_name: dn.trim(), voiceprint_name: vp.trim(), role: u.role }),
+            });
+            toast('已更新成员信息');
+            loadAdminUsers();
+          } catch (e) { toast(e.message); }
+        };
+        box.appendChild(row);
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="card error-text">${esc(e.message)}</div>`;
+    }
+  }
+
+  $('btn-open-admin').onclick = () => {
+    $('admin-modal').classList.remove('hidden');
+    switchAdminTab('cfg');
+  };
+  $('btn-close-admin').onclick = () => $('admin-modal').classList.add('hidden');
+  $('adm-tab-cfg').onclick = () => switchAdminTab('cfg');
+  $('adm-tab-tts').onclick = () => switchAdminTab('tts');
+  $('adm-tab-users').onclick = () => switchAdminTab('users');
+  $('adm-tab-pwd').onclick = () => switchAdminTab('pwd');
+  $('btn-adm-reload-cfg').onclick = loadAdminConfig;
+
+  $('btn-adm-save-cfg').onclick = async () => {
+    $('adm-cfg-msg').textContent = '正在保存...';
+    try {
+      const d = await api('/admin/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ content: $('adm-cfg-text').value }),
+      });
+      $('adm-cfg-msg').textContent = '✅ ' + (d.message || '配置已保存') + (d.restart_required ? '（部分配置需重启服务后生效）' : '');
+      toast('配置已保存');
+    } catch (e) {
+      $('adm-cfg-msg').textContent = '❌ 保存失败: ' + e.message;
+    }
+  };
+
+  $('btn-adm-send-tts').onclick = async () => {
+    const text = $('adm-tts-text').value.trim();
+    if (!text) return toast('请输入要播报的文字');
+    $('adm-tts-msg').textContent = '正在发送播报...';
+    try {
+      const d = await api('/admin/api/tts', { method: 'POST', body: JSON.stringify({ text }) });
+      $('adm-tts-msg').textContent = '✅ ' + (d.message || '已发送');
+    } catch (e) {
+      $('adm-tts-msg').textContent = '❌ ' + e.message;
+    }
+  };
+
+  $('adm-pwd-form').onsubmit = async (e) => {
+    e.preventDefault();
+    $('adm-pwd-msg').textContent = '';
+    try {
+      await api('/api/v1/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({
+          old_password: $('adm-old-pwd').value,
+          new_password: $('adm-new-pwd').value,
+        }),
+      });
+      $('adm-old-pwd').value = '';
+      $('adm-new-pwd').value = '';
+      $('adm-pwd-msg').textContent = '✅ 密码已更新并持久化在 SQLite 中';
+      toast('密码已修改');
+    } catch (err) {
+      $('adm-pwd-msg').textContent = '❌ ' + err.message;
+    }
   };
 
   // Boot

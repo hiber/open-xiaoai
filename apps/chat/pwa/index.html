@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=6" />
+  <link rel="stylesheet" href="/style.css?v=7" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -54,6 +54,7 @@
         <div id="user-badge" class="sub clickable" title="点击设置昵称与小爱声纹"></div>
       </div>
       <div class="topbar-actions">
+        <button id="btn-open-admin" class="btn small hidden">⚙️ 管理</button>
         <button id="btn-open-wy-auth" class="btn small">绑定网易云</button>
         <button id="btn-open-import" class="btn small primary">导入</button>
         <button id="btn-logout" class="btn small ghost">退出</button>
@@ -97,7 +98,10 @@
       <section id="tab-playlists" class="tab-panel hidden">
         <div class="section-head">
           <h2>歌单与收藏</h2>
-          <button id="btn-new-playlist" class="btn small">+ 新建歌单</button>
+          <div style="display:flex;gap:6px">
+            <button id="btn-sync-all-pl" class="btn small">🔄 同步网易云</button>
+            <button id="btn-new-playlist" class="btn small">+ 新建歌单</button>
+          </div>
         </div>
         <div id="playlists-list"></div>
         <div id="playlist-detail" class="hidden"></div>
@@ -237,7 +241,54 @@
     </div>
   </div>
 
+  <!-- 管理员系统管理弹窗（仅 admin 角色可见） -->
+  <div id="admin-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="section-head">
+        <h3>⚙️ 系统管理（仅管理员）</h3>
+        <button id="btn-close-admin" class="btn small ghost">关闭</button>
+      </div>
+      <div class="import-tabs">
+        <button type="button" class="btn small primary" id="adm-tab-cfg">系统配置</button>
+        <button type="button" class="btn small" id="adm-tab-tts">TTS 测试</button>
+        <button type="button" class="btn small" id="adm-tab-users">成员与声纹</button>
+        <button type="button" class="btn small" id="adm-tab-pwd">修改密码</button>
+      </div>
+
+      <div id="adm-pane-cfg">
+        <p id="adm-cfg-path" class="muted small">正在读取 config.yaml...</p>
+        <textarea id="adm-cfg-text" class="code-area" spellcheck="false"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button type="button" id="btn-adm-reload-cfg" class="btn full">重新读取</button>
+          <button type="button" id="btn-adm-save-cfg" class="btn primary full">保存配置</button>
+        </div>
+        <p id="adm-cfg-msg" class="muted small" style="margin-top:8px"></p>
+      </div>
+
+      <div id="adm-pane-tts" class="hidden">
+        <p class="muted small">让小爱音箱直接播报一段测试文字：</p>
+        <input id="adm-tts-text" type="text" placeholder="例如：小爱家庭音乐配置测试成功" />
+        <button type="button" id="btn-adm-send-tts" class="btn primary full">发送播报</button>
+        <p id="adm-tts-msg" class="muted small" style="margin-top:8px"></p>
+      </div>
+
+      <div id="adm-pane-users" class="hidden">
+        <p class="muted small">提示：<strong>admin</strong> 账户绑定的网易云账号将作为无声纹/访客语音请求的公共歌单与收藏持久层。</p>
+        <div id="adm-users-list" class="wy-list"></div>
+      </div>
+
+      <div id="adm-pane-pwd" class="hidden">
+        <form id="adm-pwd-form">
+          <input id="adm-old-pwd" type="password" placeholder="当前密码" autocomplete="current-password" required />
+          <input id="adm-new-pwd" type="password" placeholder="新密码（至少 4 位，持久化在 SQLite）" autocomplete="new-password" required />
+          <button type="submit" class="btn primary full">更新密码</button>
+        </form>
+        <p id="adm-pwd-msg" class="muted small" style="margin-top:8px"></p>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=6"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>

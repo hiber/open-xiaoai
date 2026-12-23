@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"embed"
@@ -29,6 +30,7 @@ const (
 	pwaSessionCookieName = "xiaoai_hub_session"
 	pwaSessionTTL        = 30 * 24 * time.Hour
 	discoverCacheTTL     = 10 * time.Minute
+	wySyncCacheTTL       = 2 * time.Minute
 )
 
 type discoverCacheEntry struct {
@@ -90,6 +92,11 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/netease/cookie", p.handleAuthNetEaseCookie)
 	mux.HandleFunc("/api/v1/auth/logout", p.handleLogout)
 	mux.HandleFunc("/api/v1/auth/me", p.withAuth(p.handleMe))
+	mux.HandleFunc("/api/v1/auth/password", p.withAuth(p.handleChangePassword))
+
+	// 管理员专属成员管理接口
+	mux.HandleFunc("/api/v1/admin/users", p.withAdmin(p.handleAdminUsers))
+	mux.HandleFunc("/api/v1/admin/users/", p.withAdmin(p.handleAdminUserSub))
 
 	// 发现页（官方榜单 + 精选歌单 + 歌单曲目预览）
 	mux.HandleFunc("/api/v1/discover", p.withAuth(p.handleDiscover))
@@ -180,6 +187,16 @@ func (p *pwaServer) withAuth(next func(http.ResponseWriter, *http.Request, *HubU
 		}
 		next(w, r, u)
 	}
+}
+
+func (p *pwaServer) withAdmin(next func(http.ResponseWriter, *http.Request, *HubUser)) http.HandlerFunc {
+	return p.withAuth(func(w http.ResponseWriter, r *http.Request, u *HubUser) {
+		if u.Role != "admin" {
+			writePWAError(w, http.StatusForbidden, "仅管理员可操作")
+			return
+		}
+		next(w, r, u)
+	})
 }
 
 func (p *pwaServer) setSessionCookie(w http.ResponseWriter, r *http.Request, userID int64) {
@@ -433,6 +450,174 @@ func (p *pwaServer) handleMe(w http.ResponseWriter, r *http.Request, u *HubUser)
 	}
 }
 
+func (p *pwaServer) handleChangePassword(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if err := p.store.ChangePassword(u.ID, req.OldPassword, req.NewPassword); err != nil {
+		writePWAError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (p *pwaServer) handleAdminUsers(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	users, err := p.store.ListUsersWithBindings()
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (p *pwaServer) handleAdminUserSub(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodPatch {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 PATCH")
+		return
+	}
+	idStr := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/"), "/")
+	uid, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || uid <= 0 {
+		writePWAError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	var req struct {
+		DisplayName    string `json:"display_name"`
+		VoiceprintName string `json:"voiceprint_name"`
+		Role           string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	updated, err := p.store.UpdateUserByAdmin(uid, req.DisplayName, req.VoiceprintName, req.Role)
+	if err != nil {
+		writePWAError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
+// --- NetEase Cloud-First Sync Helpers ---
+
+func extractWYTrackID(t HubTrack, trackKey string) string {
+	if strings.EqualFold(strings.TrimSpace(t.Source), "wy") && strings.TrimSpace(t.SourceID) != "" {
+		return strings.TrimSpace(t.SourceID)
+	}
+	if strings.HasPrefix(trackKey, "lx:wy:") {
+		return strings.TrimSpace(strings.TrimPrefix(trackKey, "lx:wy:"))
+	}
+	if strings.HasPrefix(t.TrackKey, "lx:wy:") {
+		return strings.TrimSpace(strings.TrimPrefix(t.TrackKey, "lx:wy:"))
+	}
+	return ""
+}
+
+func (p *pwaServer) syncUserWYFavorites(ctx context.Context, userID int64, force bool) bool {
+	b, err := p.store.GetNetEaseBinding(userID)
+	if err != nil || b == nil || b.WYCookie == "" {
+		return false
+	}
+	cacheKey := fmt.Sprintf("wy_sync_fav:%d", userID)
+	if !force {
+		if _, ok := p.getDiscoverCache(cacheKey); ok {
+			return true
+		}
+	}
+	pls, err := lxgo.FetchWYUserPlaylists(ctx, b.WYUID, b.WYCookie)
+	if err != nil {
+		return false
+	}
+	var likedID string
+	for _, pl := range pls {
+		if pl.IsLiked {
+			likedID = pl.ID
+			break
+		}
+	}
+	if likedID == "" && len(pls) > 0 {
+		likedID = pls[0].ID
+	}
+	if likedID == "" {
+		return false
+	}
+	detail, err := lxgo.FetchWYPlaylistDetail(ctx, likedID, b.WYCookie)
+	if err != nil {
+		return false
+	}
+	if err := p.store.ReplaceWYFavorites(userID, wyTracksToHub(detail.Tracks)); err != nil {
+		return false
+	}
+	p.cacheMu.Lock()
+	p.discoverCache[cacheKey] = discoverCacheEntry{data: true, expiresAt: time.Now().Add(wySyncCacheTTL)}
+	p.cacheMu.Unlock()
+	return true
+}
+
+func (p *pwaServer) syncUserWYPlaylists(ctx context.Context, userID int64, force bool) bool {
+	b, err := p.store.GetNetEaseBinding(userID)
+	if err != nil || b == nil || b.WYCookie == "" {
+		return false
+	}
+	cacheKey := fmt.Sprintf("wy_sync_pls:%d", userID)
+	if !force {
+		if _, ok := p.getDiscoverCache(cacheKey); ok {
+			return true
+		}
+	}
+	pls, err := lxgo.FetchWYUserPlaylists(ctx, b.WYUID, b.WYCookie)
+	if err != nil {
+		return false
+	}
+	for _, pl := range pls {
+		if pl.IsLiked {
+			continue
+		}
+		_, _ = p.store.UpsertWYPlaylistMeta(userID, pl.ID, pl.Name, pl.CoverImgURL)
+	}
+	p.cacheMu.Lock()
+	p.discoverCache[cacheKey] = discoverCacheEntry{data: true, expiresAt: time.Now().Add(wySyncCacheTTL)}
+	p.cacheMu.Unlock()
+	return true
+}
+
+func (p *pwaServer) recordAndScrobble(userID int64, device string, t HubTrack) {
+	_ = p.store.RecordHistory(userID, device, t)
+	wyID := extractWYTrackID(t, t.TrackKey)
+	if wyID == "" {
+		return
+	}
+	b, err := p.store.GetNetEaseBinding(userID)
+	if err != nil || b == nil || b.WYCookie == "" {
+		return
+	}
+	cookie := b.WYCookie
+	durSec := int(t.DurationMs / 1000)
+	if durSec <= 0 {
+		durSec = 180
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := lxgo.ScrobbleWYTrack(ctx, cookie, wyID, "", durSec); err != nil {
+			log.Printf("⚠️ [pwa/wy-scrobble] user=%d track=%s err=%v", userID, wyID, err)
+		}
+	}()
+}
+
 // --- Discover (Charts & Featured Playlists) ---
 
 func (p *pwaServer) getDiscoverCache(key string) (any, bool) {
@@ -585,35 +770,57 @@ func (p *pwaServer) handleLocal(w http.ResponseWriter, r *http.Request, _ *HubUs
 func (p *pwaServer) handleFavorites(w http.ResponseWriter, r *http.Request, u *HubUser) {
 	switch r.Method {
 	case http.MethodGet:
+		refresh := r.URL.Query().Get("refresh") == "1"
+		synced := p.syncUserWYFavorites(r.Context(), u.ID, refresh)
 		list, err := p.store.ListFavorites(u.ID)
 		if err != nil {
 			writePWAError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writePWAJSON(w, http.StatusOK, map[string]any{"tracks": list})
+		writePWAJSON(w, http.StatusOK, map[string]any{"tracks": list, "cloud_synced": synced})
 	case http.MethodPost:
 		var t HubTrack
 		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
 			writePWAError(w, http.StatusBadRequest, "曲目格式错误")
 			return
 		}
+		cloudSynced := false
+		if wyID := extractWYTrackID(t, t.TrackKey); wyID != "" {
+			if b, err := p.store.GetNetEaseBinding(u.ID); err == nil && b != nil && b.WYCookie != "" {
+				if err := lxgo.SetWYTrackLike(r.Context(), b.WYCookie, wyID, true); err != nil {
+					writePWAError(w, http.StatusBadGateway, err.Error())
+					return
+				}
+				cloudSynced = true
+			}
+		}
 		saved, err := p.store.AddFavorite(u.ID, t)
 		if err != nil {
 			writePWAError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writePWAJSON(w, http.StatusOK, map[string]any{"track": saved})
+		writePWAJSON(w, http.StatusOK, map[string]any{"track": saved, "cloud_synced": cloudSynced})
 	case http.MethodDelete:
 		key := strings.TrimSpace(r.URL.Query().Get("track_key"))
 		if key == "" {
 			writePWAError(w, http.StatusBadRequest, "缺少 track_key")
 			return
 		}
+		cloudSynced := false
+		if wyID := extractWYTrackID(HubTrack{}, key); wyID != "" {
+			if b, err := p.store.GetNetEaseBinding(u.ID); err == nil && b != nil && b.WYCookie != "" {
+				if err := lxgo.SetWYTrackLike(r.Context(), b.WYCookie, wyID, false); err != nil {
+					writePWAError(w, http.StatusBadGateway, err.Error())
+					return
+				}
+				cloudSynced = true
+			}
+		}
 		if err := p.store.RemoveFavorite(u.ID, key); err != nil {
 			writePWAError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writePWAJSON(w, http.StatusOK, map[string]any{"ok": true, "cloud_synced": cloudSynced})
 	default:
 		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
 	}
@@ -624,12 +831,55 @@ func (p *pwaServer) handleHistory(w http.ResponseWriter, r *http.Request, u *Hub
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
-	items, err := p.store.ListHistory(u.ID, 60)
+	localItems, err := p.store.ListHistory(u.ID, 60)
 	if err != nil {
 		writePWAError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writePWAJSON(w, http.StatusOK, map[string]any{"items": items})
+	cloudSynced := false
+	merged := make([]HubHistoryItem, 0, len(localItems)+50)
+	seen := make(map[string]struct{}, len(localItems)+50)
+
+	if b, bErr := p.store.GetNetEaseBinding(u.ID); bErr == nil && b != nil && b.WYCookie != "" {
+		refresh := r.URL.Query().Get("refresh") == "1"
+		cacheKey := fmt.Sprintf("wy_recent:%d", u.ID)
+		var recent []lxgo.WYRecentSongItem
+		if !refresh {
+			if cached, ok := p.getDiscoverCache(cacheKey); ok {
+				recent = cached.([]lxgo.WYRecentSongItem)
+				cloudSynced = true
+			}
+		}
+		if !cloudSynced {
+			if fetched, fErr := lxgo.FetchWYRecentSongs(r.Context(), b.WYCookie, 60); fErr == nil {
+				recent = fetched
+				cloudSynced = true
+				p.cacheMu.Lock()
+				p.discoverCache[cacheKey] = discoverCacheEntry{data: fetched, expiresAt: time.Now().Add(wySyncCacheTTL)}
+				p.cacheMu.Unlock()
+			}
+		}
+		for _, it := range recent {
+			ht := wyTracksToHub([]lxgo.WYTrack{it.Track})[0]
+			ts := ""
+			if it.PlayedAt > 0 {
+				ts = time.UnixMilli(it.PlayedAt).Format(time.RFC3339)
+			}
+			merged = append(merged, HubHistoryItem{
+				Device:   "netease",
+				Track:    ht,
+				PlayedAt: ts,
+			})
+			seen[ht.TrackKey] = struct{}{}
+		}
+	}
+	for _, it := range localItems {
+		if _, dup := seen[it.Track.TrackKey]; dup {
+			continue
+		}
+		merged = append(merged, it)
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"items": merged, "cloud_synced": cloudSynced})
 }
 
 // --- Playlists ---
@@ -637,12 +887,14 @@ func (p *pwaServer) handleHistory(w http.ResponseWriter, r *http.Request, u *Hub
 func (p *pwaServer) handlePlaylists(w http.ResponseWriter, r *http.Request, u *HubUser) {
 	switch r.Method {
 	case http.MethodGet:
+		refresh := r.URL.Query().Get("refresh") == "1"
+		synced := p.syncUserWYPlaylists(r.Context(), u.ID, refresh)
 		list, err := p.store.ListPlaylists(u.ID)
 		if err != nil {
 			writePWAError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writePWAJSON(w, http.StatusOK, map[string]any{"playlists": list})
+		writePWAJSON(w, http.StatusOK, map[string]any{"playlists": list, "cloud_synced": synced})
 	case http.MethodPost:
 		var req struct {
 			Name       string `json:"name"`
@@ -652,12 +904,26 @@ func (p *pwaServer) handlePlaylists(w http.ResponseWriter, r *http.Request, u *H
 			writePWAError(w, http.StatusBadRequest, "参数错误")
 			return
 		}
+		if b, err := p.store.GetNetEaseBinding(u.ID); err == nil && b != nil && b.WYCookie != "" {
+			created, err := lxgo.CreateWYPlaylist(r.Context(), b.WYCookie, req.Name, req.Visibility == "private")
+			if err != nil {
+				writePWAError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			pl, err := p.store.UpsertWYPlaylistMeta(u.ID, created.ID, created.Name, created.CoverImgURL)
+			if err != nil {
+				writePWAError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl, "cloud_synced": true})
+			return
+		}
 		pl, err := p.store.CreatePlaylist(u.ID, req.Name, "", "custom", "", req.Visibility)
 		if err != nil {
 			writePWAError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl})
+		writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl, "cloud_synced": false})
 	default:
 		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
 	}
@@ -684,8 +950,26 @@ func (p *pwaServer) handlePlaylistSub(w http.ResponseWriter, r *http.Request, u 
 				writePWAError(w, http.StatusNotFound, "歌单不存在")
 				return
 			}
+			refresh := r.URL.Query().Get("refresh") == "1"
+			if pl.SourceType == "wy" && pl.SourceID != "" && (len(tracks) == 0 || refresh) {
+				cookie := ""
+				if b, bErr := p.store.GetNetEaseBinding(u.ID); bErr == nil && b != nil {
+					cookie = b.WYCookie
+				}
+				if detail, dErr := lxgo.FetchWYPlaylistDetail(r.Context(), pl.SourceID, cookie); dErr == nil {
+					tracks = wyTracksToHub(detail.Tracks)
+					if updated, uErr := p.store.UpsertExternalPlaylist(u.ID, "wy", detail.ID, detail.Name, detail.CoverImgURL, tracks); uErr == nil {
+						pl = updated
+					}
+				}
+			}
 			writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl, "tracks": tracks})
 		case http.MethodDelete:
+			if pl, _, gErr := p.store.GetPlaylistWithTracks(u.ID, pid); gErr == nil && pl.SourceType == "wy" && pl.SourceID != "" {
+				if b, bErr := p.store.GetNetEaseBinding(u.ID); bErr == nil && b != nil && b.WYCookie != "" {
+					_ = lxgo.DeleteWYPlaylist(r.Context(), b.WYCookie, pl.SourceID)
+				}
+			}
 			if err := p.store.DeletePlaylist(u.ID, pid); err != nil {
 				writePWAError(w, http.StatusNotFound, "无法删除歌单")
 				return
@@ -706,18 +990,42 @@ func (p *pwaServer) handlePlaylistSub(w http.ResponseWriter, r *http.Request, u 
 				writePWAError(w, http.StatusBadRequest, "曲目格式错误")
 				return
 			}
+			cloudSynced := false
+			if pl, _, gErr := p.store.GetPlaylistWithTracks(u.ID, pid); gErr == nil && pl.SourceType == "wy" && pl.SourceID != "" {
+				if wyID := extractWYTrackID(t, t.TrackKey); wyID != "" {
+					if b, bErr := p.store.GetNetEaseBinding(u.ID); bErr == nil && b != nil && b.WYCookie != "" {
+						if err := lxgo.ManipulateWYPlaylistTracks(r.Context(), b.WYCookie, "add", pl.SourceID, []string{wyID}); err != nil {
+							writePWAError(w, http.StatusBadGateway, err.Error())
+							return
+						}
+						cloudSynced = true
+					}
+				}
+			}
 			if err := p.store.AddTrackToPlaylist(u.ID, pid, t); err != nil {
 				writePWAError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true, "cloud_synced": cloudSynced})
 		case http.MethodDelete:
 			key := strings.TrimSpace(r.URL.Query().Get("track_key"))
+			cloudSynced := false
+			if pl, _, gErr := p.store.GetPlaylistWithTracks(u.ID, pid); gErr == nil && pl.SourceType == "wy" && pl.SourceID != "" {
+				if wyID := extractWYTrackID(HubTrack{}, key); wyID != "" {
+					if b, bErr := p.store.GetNetEaseBinding(u.ID); bErr == nil && b != nil && b.WYCookie != "" {
+						if err := lxgo.ManipulateWYPlaylistTracks(r.Context(), b.WYCookie, "del", pl.SourceID, []string{wyID}); err != nil {
+							writePWAError(w, http.StatusBadGateway, err.Error())
+							return
+						}
+						cloudSynced = true
+					}
+				}
+			}
 			if err := p.store.RemoveTrackFromPlaylist(u.ID, pid, key); err != nil {
 				writePWAError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true, "cloud_synced": cloudSynced})
 		default:
 			writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
 		}
@@ -1026,7 +1334,7 @@ func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubU
 		writePWAError(w, http.StatusBadGateway, "无效的播放直链")
 		return
 	}
-	_ = p.store.RecordHistory(u.ID, "pwa", HubTrack{
+	p.recordAndScrobble(u.ID, "pwa", HubTrack{
 		TrackKey: trackKey,
 		Source:   source,
 		SourceID: sourceID,
@@ -1071,7 +1379,7 @@ func (p *pwaServer) handleSpeakerPlay(w http.ResponseWriter, r *http.Request, u 
 	if idx < 0 || idx >= len(req.Tracks) {
 		idx = 0
 	}
-	_ = p.store.RecordHistory(u.ID, "xiaoai", req.Tracks[idx])
+	p.recordAndScrobble(u.ID, "xiaoai", req.Tracks[idx])
 	if err := mod.PlayTracksOnSpeaker(hubToBridgeTracks(req.Tracks), idx, req.Announce); err != nil {
 		writePWAError(w, http.StatusInternalServerError, err.Error())
 		return

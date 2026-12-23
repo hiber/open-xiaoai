@@ -115,12 +115,29 @@ func (a *appRuntime) attachMusicHubHooks(mod *music.Module) {
 			}
 			a.mu.RLock()
 			store := a.musicStore
+			pwa := a.pwaServer
 			a.mu.RUnlock()
 			if store == nil {
 				return "", nil, false
 			}
+			if pwa != nil {
+				pwa.syncUserWYPlaylists(context.Background(), u.ID, false)
+			}
 			pl, tracks, err := store.FindPlaylistByName(u.ID, name)
-			if err != nil || pl == nil || len(tracks) == 0 {
+			if err != nil || pl == nil {
+				return "", nil, false
+			}
+			if len(tracks) == 0 && pl.SourceType == "wy" && pl.SourceID != "" {
+				cookie := ""
+				if b, bErr := store.GetNetEaseBinding(u.ID); bErr == nil && b != nil {
+					cookie = b.WYCookie
+				}
+				if detail, dErr := lxgo.FetchWYPlaylistDetail(context.Background(), pl.SourceID, cookie); dErr == nil {
+					tracks = wyTracksToHub(detail.Tracks)
+					_, _ = store.UpsertExternalPlaylist(u.ID, "wy", detail.ID, detail.Name, detail.CoverImgURL, tracks)
+				}
+			}
+			if len(tracks) == 0 {
 				return "", nil, false
 			}
 			return pl.Name, hubToBridgeTracks(tracks), true
@@ -157,7 +174,13 @@ func (a *appRuntime) attachMusicHubHooks(mod *music.Module) {
 			if store == nil {
 				return nil
 			}
-			_, err := store.AddFavorite(u.ID, bridgeToHubTracks([]music.BridgeTrack{tr})[0])
+			ht := bridgeToHubTracks([]music.BridgeTrack{tr})[0]
+			if wyID := extractWYTrackID(ht, ht.TrackKey); wyID != "" {
+				if b, bErr := store.GetNetEaseBinding(u.ID); bErr == nil && b != nil && b.WYCookie != "" {
+					_ = lxgo.SetWYTrackLike(context.Background(), b.WYCookie, wyID, true)
+				}
+			}
+			_, err := store.AddFavorite(u.ID, ht)
 			return err
 		},
 		ListFavorites: func() ([]music.BridgeTrack, error) {
@@ -167,9 +190,13 @@ func (a *appRuntime) attachMusicHubHooks(mod *music.Module) {
 			}
 			a.mu.RLock()
 			store := a.musicStore
+			pwa := a.pwaServer
 			a.mu.RUnlock()
 			if store == nil {
 				return nil, nil
+			}
+			if pwa != nil {
+				pwa.syncUserWYFavorites(context.Background(), u.ID, false)
 			}
 			favs, err := store.ListFavorites(u.ID)
 			if err != nil {

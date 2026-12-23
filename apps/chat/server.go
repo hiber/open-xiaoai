@@ -45,10 +45,10 @@ func startServer(ctx context.Context, app *appRuntime) error {
 
 	mux := http.NewServeMux()
 	admin := newAdminServer(app)
-	mux.HandleFunc("/admin", withAppAuth(app, admin.handlePage))
-	mux.HandleFunc("/admin/", withAppAuth(app, admin.handlePage))
-	mux.HandleFunc("/admin/api/config", withAppAuth(app, admin.handleConfig))
-	mux.HandleFunc("/admin/api/tts", withAppAuth(app, admin.handleTTS))
+	mux.HandleFunc("/admin", withAdminPageAuth(app, admin.handlePage))
+	mux.HandleFunc("/admin/", withAdminPageAuth(app, admin.handlePage))
+	mux.HandleFunc("/admin/api/config", withAdminAPIAuth(app, admin.handleConfig))
+	mux.HandleFunc("/admin/api/tts", withAdminAPIAuth(app, admin.handleTTS))
 	if pwa := app.PWAServer(); pwa != nil {
 		pwa.registerRoutes(mux)
 	}
@@ -82,9 +82,41 @@ func startServer(ctx context.Context, app *appRuntime) error {
 	return server.Serve(listener)
 }
 
-func withAppAuth(app *appRuntime, next http.HandlerFunc) http.HandlerFunc {
+func checkAdminRequest(app *appRuntime, r *http.Request) (authorized bool, loggedIn bool) {
+	if pwa := app.PWAServer(); pwa != nil {
+		if u, ok := pwa.currentUser(r); ok && u != nil {
+			return u.Role == "admin", true
+		}
+	}
+	cfg := app.Config()
+	if cfg.Auth.RequiresAuth() {
+		if user, pass, ok := parseBasicAuth(r); ok && cfg.Auth.ValidateAuth(user, pass) {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+func withAdminPageAuth(app *appRuntime, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeAppRequest(app, w, r) {
+		ok, _ := checkAdminRequest(app, r)
+		if !ok {
+			http.Redirect(w, r, "/", http.StatusFound)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func withAdminAPIAuth(app *appRuntime, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ok, loggedIn := checkAdminRequest(app, r)
+		if !ok {
+			if loggedIn {
+				writeAdminError(w, http.StatusForbidden, "仅管理员账户可访问系统管理接口")
+			} else {
+				writeAdminError(w, http.StatusUnauthorized, "请先使用管理员账户登录")
+			}
 			return
 		}
 		next(w, r)

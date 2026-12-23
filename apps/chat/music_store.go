@@ -80,6 +80,7 @@ type PWAUserConfig struct {
 	Username       string `yaml:"username"`
 	Password       string `yaml:"password"`
 	DisplayName    string `yaml:"display_name,omitempty"`
+	Role           string `yaml:"role,omitempty"` // "admin" | "user"
 	VoiceprintID   string `yaml:"voiceprint_id,omitempty"`
 	VoiceprintName string `yaml:"voiceprint_name,omitempty"`
 }
@@ -88,8 +89,16 @@ type HubUser struct {
 	ID             int64  `json:"id"`
 	Username       string `json:"username"`
 	DisplayName    string `json:"display_name"`
+	Role           string `json:"role"` // "admin" | "user"
 	VoiceprintID   string `json:"voiceprint_id,omitempty"`
 	VoiceprintName string `json:"voiceprint_name,omitempty"`
+}
+
+type AdminUserItem struct {
+	HubUser
+	WYUID      string `json:"wy_uid,omitempty"`
+	WYNickname string `json:"wy_nickname,omitempty"`
+	WYAvatar   string `json:"wy_avatar,omitempty"`
 }
 
 type HubTrack struct {
@@ -175,6 +184,7 @@ func initMusicStoreSchema(db *sql.DB) error {
 			username TEXT NOT NULL UNIQUE,
 			password_hash TEXT NOT NULL,
 			display_name TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'user',
 			voiceprint_id TEXT NOT NULL DEFAULT '',
 			voiceprint_name TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
@@ -243,6 +253,9 @@ func initMusicStoreSchema(db *sql.DB) error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
+	// 兼容旧库迁移：为 users 表补加 role 列（已存在时静默忽略）
+	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`)
+	_, _ = db.Exec(`UPDATE users SET role = 'admin' WHERE username = 'admin' AND (role = '' OR role IS NULL)`)
 	return nil
 }
 
@@ -271,21 +284,9 @@ func (s *MusicStore) GetOrCreateSessionSecret(override string) (string, error) {
 	return secret, nil
 }
 
-// SyncConfigUsers 将 config.yaml 中的家庭成员同步到 SQLite，并在数据库为空时确保至少有一个默认账号。
+// SyncConfigUsers 将 config.yaml 中的家庭成员同步到 SQLite，并确保默认 admin 账户存在（密码存储在 SQLite，支持在线修改）。
 func (s *MusicStore) SyncConfigUsers(users []PWAUserConfig) error {
 	now := time.Now().Format(time.RFC3339)
-	if len(users) == 0 {
-		var count int
-		if err := s.db.QueryRow(`SELECT COUNT(1) FROM users`).Scan(&count); err == nil && count > 0 {
-			return nil
-		}
-		users = []PWAUserConfig{{
-			Username:       "admin",
-			Password:       "open-xiaoai",
-			DisplayName:    "家庭默认",
-			VoiceprintName: "",
-		}}
-	}
 	for _, u := range users {
 		uname := strings.TrimSpace(u.Username)
 		if uname == "" {
@@ -295,17 +296,37 @@ func (s *MusicStore) SyncConfigUsers(users []PWAUserConfig) error {
 		if display == "" {
 			display = uname
 		}
+		role := strings.TrimSpace(u.Role)
+		if role == "" {
+			if uname == "admin" {
+				role = "admin"
+			} else {
+				role = "user"
+			}
+		}
 		pwHash := hashPassword(uname, u.Password)
 		_, err := s.db.Exec(`
-			INSERT INTO users(username, password_hash, display_name, voiceprint_id, voiceprint_name, created_at)
-			VALUES(?, ?, ?, ?, ?, ?)
+			INSERT INTO users(username, password_hash, display_name, role, voiceprint_id, voiceprint_name, created_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(username) DO UPDATE SET
 				password_hash = excluded.password_hash,
 				display_name = excluded.display_name,
+				role = excluded.role,
 				voiceprint_id = excluded.voiceprint_id,
 				voiceprint_name = excluded.voiceprint_name
-		`, uname, pwHash, display, strings.TrimSpace(u.VoiceprintID), strings.TrimSpace(u.VoiceprintName), now)
+		`, uname, pwHash, display, role, strings.TrimSpace(u.VoiceprintID), strings.TrimSpace(u.VoiceprintName), now)
 		if err != nil {
+			return err
+		}
+	}
+	// 确保始终存在至少一个 admin 账户（若已存在则绝不覆盖其 SQLite 密码）
+	var adminCount int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM users WHERE role = 'admin' OR username = 'admin'`).Scan(&adminCount); err == nil && adminCount == 0 {
+		pwHash := hashPassword("admin", "open-xiaoai")
+		if _, err := s.db.Exec(`
+			INSERT OR IGNORE INTO users(username, password_hash, display_name, role, voiceprint_id, voiceprint_name, created_at)
+			VALUES('admin', ?, '管理员(公共)', 'admin', '', '', ?)
+		`, pwHash, now); err != nil {
 			return err
 		}
 	}
@@ -317,9 +338,9 @@ func (s *MusicStore) Authenticate(username, password string) (*HubUser, error) {
 	var u HubUser
 	var pwHash string
 	err := s.db.QueryRow(`
-		SELECT id, username, password_hash, display_name, voiceprint_id, voiceprint_name
+		SELECT id, username, password_hash, display_name, role, voiceprint_id, voiceprint_name
 		FROM users WHERE username = ?
-	`, uname).Scan(&u.ID, &u.Username, &pwHash, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
+	`, uname).Scan(&u.ID, &u.Username, &pwHash, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil || pwHash == "" {
 		return nil, errors.New("用户名或密码错误")
 	}
@@ -330,49 +351,121 @@ func (s *MusicStore) Authenticate(username, password string) (*HubUser, error) {
 	return &u, nil
 }
 
+func (s *MusicStore) ChangePassword(userID int64, oldPassword, newPassword string) error {
+	newPassword = strings.TrimSpace(newPassword)
+	if len(newPassword) < 4 {
+		return errors.New("新密码长度至少 4 位")
+	}
+	var uname, pwHash string
+	if err := s.db.QueryRow(`SELECT username, password_hash FROM users WHERE id = ?`, userID).Scan(&uname, &pwHash); err != nil {
+		return errors.New("用户不存在")
+	}
+	if pwHash != "" {
+		expected := hashPassword(uname, oldPassword)
+		if subtle.ConstantTimeCompare([]byte(pwHash), []byte(expected)) != 1 {
+			return errors.New("原密码错误")
+		}
+	}
+	newHash := hashPassword(uname, newPassword)
+	_, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID)
+	return err
+}
+
 func (s *MusicStore) GetUserByID(id int64) (*HubUser, error) {
 	var u HubUser
 	err := s.db.QueryRow(`
-		SELECT id, username, display_name, voiceprint_id, voiceprint_name
+		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
 		FROM users WHERE id = ?
-	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
+	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
-// ResolveVoiceprintUser 根据小爱声纹 ID 或昵称匹配家庭成员，未命中时回退至默认用户（首条记录）。
+// ResolveVoiceprintUser 根据小爱声纹 ID 或昵称匹配家庭成员，未命中时固定回退至 admin 公共账户。
 func (s *MusicStore) ResolveVoiceprintUser(vpID, vpName string) (*HubUser, error) {
 	vpID = strings.TrimSpace(vpID)
 	vpName = strings.TrimSpace(vpName)
 	var u HubUser
 	if vpID != "" {
 		err := s.db.QueryRow(`
-			SELECT id, username, display_name, voiceprint_id, voiceprint_name
+			SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
 			FROM users WHERE voiceprint_id = ? LIMIT 1
-		`, vpID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
+		`, vpID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
 		if err == nil {
 			return &u, nil
 		}
 	}
 	if vpName != "" {
 		err := s.db.QueryRow(`
-			SELECT id, username, display_name, voiceprint_id, voiceprint_name
+			SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
 			FROM users WHERE voiceprint_name = ? OR display_name = ? LIMIT 1
-		`, vpName, vpName).Scan(&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
+		`, vpName, vpName).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
 		if err == nil {
 			return &u, nil
 		}
 	}
+	// 无声纹 / 未命中任何成员：优先回退到 admin（其绑定的网易云作为非声纹公共持久层）
 	err := s.db.QueryRow(`
-		SELECT id, username, display_name, voiceprint_id, voiceprint_name
+		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+		FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1
+	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+	if err == nil {
+		return &u, nil
+	}
+	err = s.db.QueryRow(`
+		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
 		FROM users ORDER BY id ASC LIMIT 1
-	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
+	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil {
 		return nil, err
 	}
 	return &u, nil
+}
+
+func (s *MusicStore) ListUsersWithBindings() ([]AdminUserItem, error) {
+	rows, err := s.db.Query(`
+		SELECT u.id, u.username, u.display_name, u.role, u.voiceprint_id, u.voiceprint_name,
+		       COALESCE(b.wy_uid, ''), COALESCE(b.wy_nickname, ''), COALESCE(b.wy_avatar, '')
+		FROM users u
+		LEFT JOIN user_netease_bindings b ON b.user_id = u.id
+		ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AdminUserItem, 0)
+	for rows.Next() {
+		var it AdminUserItem
+		if err := rows.Scan(
+			&it.ID, &it.Username, &it.DisplayName, &it.Role, &it.VoiceprintID, &it.VoiceprintName,
+			&it.WYUID, &it.WYNickname, &it.WYAvatar,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *MusicStore) UpdateUserByAdmin(userID int64, displayName, voiceprintName, role string) (*HubUser, error) {
+	displayName = strings.TrimSpace(displayName)
+	voiceprintName = strings.TrimSpace(voiceprintName)
+	role = strings.TrimSpace(role)
+	if displayName == "" {
+		return nil, errors.New("显示名称不能为空")
+	}
+	if role != "admin" && role != "user" {
+		role = "user"
+	}
+	if _, err := s.db.Exec(`
+		UPDATE users SET display_name = ?, voiceprint_name = ?, role = ? WHERE id = ?
+	`, displayName, voiceprintName, role, userID); err != nil {
+		return nil, err
+	}
+	return s.GetUserByID(userID)
 }
 
 func normalizeTrack(t HubTrack) HubTrack {
@@ -801,13 +894,13 @@ func (s *MusicStore) GetUserByNetEaseUID(wyUID string) (*HubUser, *NetEaseBindin
 	var u HubUser
 	var b NetEaseBinding
 	err := s.db.QueryRow(`
-		SELECT u.id, u.username, u.display_name, u.voiceprint_id, u.voiceprint_name,
+		SELECT u.id, u.username, u.display_name, u.role, u.voiceprint_id, u.voiceprint_name,
 		       b.user_id, b.wy_uid, b.wy_nickname, b.wy_avatar, b.wy_cookie, b.updated_at
 		FROM user_netease_bindings b
 		JOIN users u ON u.id = b.user_id
 		WHERE b.wy_uid = ?
 	`, wyUID).Scan(
-		&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName,
+		&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName,
 		&b.UserID, &b.WYUID, &b.WYNickname, &b.WYAvatar, &b.WYCookie, &b.UpdatedAt,
 	)
 	if err != nil {
@@ -918,4 +1011,91 @@ func (s *MusicStore) UpdateUserProfile(userID int64, displayName, voiceprintName
 func (s *MusicStore) DeleteNetEaseBinding(userID int64) error {
 	_, err := s.db.Exec(`DELETE FROM user_netease_bindings WHERE user_id = ?`, userID)
 	return err
+}
+
+// ReplaceWYFavorites 用网易云「我喜欢的音乐」刷新本地缓存，保留本地硬盘/非网易云平台的补充收藏。
+func (s *MusicStore) ReplaceWYFavorites(userID int64, tracks []HubTrack) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM favorites WHERE user_id = ? AND track_key LIKE 'lx:wy:%'`, userID); err != nil {
+		return err
+	}
+	baseTime := time.Now()
+	for i, t := range tracks {
+		t = normalizeTrack(t)
+		if t.TrackKey == "" || t.Name == "" {
+			continue
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO tracks(track_key, source, source_id, name, singer, album, duration_ms, pic_url, local_path)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(track_key) DO UPDATE SET
+				name = excluded.name,
+				singer = CASE WHEN excluded.singer != '' THEN excluded.singer ELSE tracks.singer END,
+				album = CASE WHEN excluded.album != '' THEN excluded.album ELSE tracks.album END,
+				duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+				pic_url = CASE WHEN excluded.pic_url != '' THEN excluded.pic_url ELSE tracks.pic_url END
+		`, t.TrackKey, t.Source, t.SourceID, t.Name, t.Singer, t.Album, t.DurationMs, t.PicURL, t.LocalPath); err != nil {
+			return err
+		}
+		ts := baseTime.Add(-time.Duration(i) * time.Second).Format(time.RFC3339)
+		if _, err := tx.Exec(`
+			INSERT OR REPLACE INTO favorites(user_id, track_key, created_at) VALUES(?, ?, ?)
+		`, userID, t.TrackKey, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UpsertWYPlaylistMeta 缓存网易云歌单元数据（不清空已缓存曲目），供列表展示与小爱语音歌单模糊匹配。
+func (s *MusicStore) UpsertWYPlaylistMeta(userID int64, sourceID, name, coverURL string) (*HubPlaylist, error) {
+	now := time.Now().Format(time.RFC3339)
+	sourceID = strings.TrimSpace(sourceID)
+	name = strings.TrimSpace(name)
+	if sourceID == "" || name == "" {
+		return nil, errors.New("source_id and name required")
+	}
+	var existingID int64
+	err := s.db.QueryRow(`
+		SELECT id FROM playlists WHERE user_id = ? AND source_type = 'wy' AND source_id = ?
+	`, userID, sourceID).Scan(&existingID)
+	if err == nil && existingID > 0 {
+		if _, err := s.db.Exec(`
+			UPDATE playlists SET name = ?, cover_url = ?, updated_at = ? WHERE id = ?
+		`, name, coverURL, now, existingID); err != nil {
+			return nil, err
+		}
+		return &HubPlaylist{
+			ID:         existingID,
+			UserID:     userID,
+			Name:       name,
+			CoverURL:   coverURL,
+			SourceType: "wy",
+			SourceID:   sourceID,
+			Visibility: "family",
+			UpdatedAt:  now,
+		}, nil
+	}
+	res, err := s.db.Exec(`
+		INSERT INTO playlists(user_id, name, cover_url, source_type, source_id, visibility, updated_at)
+		VALUES(?, ?, ?, 'wy', ?, 'family', ?)
+	`, userID, name, coverURL, sourceID, now)
+	if err != nil {
+		return nil, err
+	}
+	pid, _ := res.LastInsertId()
+	return &HubPlaylist{
+		ID:         pid,
+		UserID:     userID,
+		Name:       name,
+		CoverURL:   coverURL,
+		SourceType: "wy",
+		SourceID:   sourceID,
+		Visibility: "family",
+		UpdatedAt:  now,
+	}, nil
 }

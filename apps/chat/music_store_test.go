@@ -123,4 +123,23 @@ func TestMusicStoreMultiUserAndNetEaseSync(t *testing.T) {
 	if err != nil || vpResolved.ID != newUser.ID {
 		t.Fatalf("ResolveVoiceprintUser for NetEase user: err=%v u=%+v", err, vpResolved)
 	}
+
+	// Default admin fallback for non-voiceprint requests & SQLite password change
+	fallbackUser, err := store.ResolveVoiceprintUser("", "")
+	if err != nil || fallbackUser.Username != "admin" || fallbackUser.Role != "admin" {
+		t.Fatalf("expected non-voiceprint fallback to admin, got err=%v u=%+v", err, fallbackUser)
+	}
+	if err := store.ChangePassword(fallbackUser.ID, "open-xiaoai", "newpass123"); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
+	if _, err := store.Authenticate("admin", "newpass123"); err != nil {
+		t.Fatalf("Authenticate with new password failed: %v", err)
+	}
+	// SyncConfigUsers with empty slice must NOT overwrite admin's changed password
+	if err := store.SyncConfigUsers(nil); err != nil {
+		t.Fatalf("SyncConfigUsers(nil): %v", err)
+	}
+	if _, err := store.Authenticate("admin", "newpass123"); err != nil {
+		t.Fatalf("admin password overwritten by SyncConfigUsers: %v", err)
+	}
 }

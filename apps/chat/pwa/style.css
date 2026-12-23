@@ -194,6 +194,13 @@ main { padding: 14px 14px calc(146px + env(safe-area-inset-bottom)); max-width: 
   background: var(--card); border: 1px solid var(--border); border-radius: 20px;
   padding: 18px;
 }
+.modal-wide { max-width: 680px; }
+.code-area {
+  width: 100%; min-height: 260px; padding: 10px 12px; border-radius: 12px;
+  background: #0b0f14; color: #e6edf3; border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5;
+  resize: vertical;
+}
 .import-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .login-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
 .clickable { cursor: pointer; text-decoration: underline dotted; }
