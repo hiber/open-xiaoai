@@ -57,6 +57,14 @@ func TestMusicStoreMultiUserAndNetEaseSync(t *testing.T) {
 	if err != nil || foundPl.ID != pl.ID || len(tracks) != 2 {
 		t.Fatalf("FindPlaylistByName: %v %+v len=%d", err, foundPl, len(tracks))
 	}
+	// Playlists are strictly isolated per user (kid and admin cannot see dad's playlists)
+	kidPls, _ := store.ListPlaylists(vpUser.ID)
+	if len(kidPls) != 0 {
+		t.Fatalf("expected kid to see 0 playlists, got %d", len(kidPls))
+	}
+	if _, _, err := store.GetPlaylistWithTracks(vpUser.ID, pl.ID); err == nil {
+		t.Fatalf("expected kid to be denied access to dad's playlist")
+	}
 
 	// History
 	if err := store.RecordHistory(dad.ID, "xiaoai", t1); err != nil {

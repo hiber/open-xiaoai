@@ -630,7 +630,7 @@ func (s *MusicStore) UpsertExternalPlaylist(userID int64, sourceType, sourceID, 
 	if errors.Is(err, sql.ErrNoRows) {
 		res, err := tx.Exec(`
 			INSERT INTO playlists(user_id, name, cover_url, source_type, source_id, visibility, updated_at)
-			VALUES(?, ?, ?, ?, ?, 'family', ?)
+			VALUES(?, ?, ?, ?, ?, 'private', ?)
 		`, userID, name, coverURL, sourceType, sourceID, now)
 		if err != nil {
 			return nil, err
@@ -685,7 +685,7 @@ func (s *MusicStore) UpsertExternalPlaylist(userID int64, sourceType, sourceID, 
 		CoverURL:   coverURL,
 		SourceType: sourceType,
 		SourceID:   sourceID,
-		Visibility: "family",
+		Visibility: "private",
 		TrackCount: inserted,
 		UpdatedAt:  now,
 	}, nil
@@ -697,7 +697,7 @@ func (s *MusicStore) ListPlaylists(userID int64) ([]HubPlaylist, error) {
 		       COUNT(pt.track_key) as track_count
 		FROM playlists p
 		LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
-		WHERE p.user_id = ? OR p.visibility = 'family'
+		WHERE p.user_id = ?
 		GROUP BY p.id
 		ORDER BY p.updated_at DESC, p.id DESC
 	`, userID)
@@ -721,7 +721,7 @@ func (s *MusicStore) GetPlaylistWithTracks(userID, playlistID int64) (*HubPlayli
 	err := s.db.QueryRow(`
 		SELECT id, user_id, name, cover_url, source_type, source_id, visibility, updated_at
 		FROM playlists
-		WHERE id = ? AND (user_id = ? OR visibility = 'family')
+		WHERE id = ? AND user_id = ?
 	`, playlistID, userID).Scan(&p.ID, &p.UserID, &p.Name, &p.CoverURL, &p.SourceType, &p.SourceID, &p.Visibility, &p.UpdatedAt)
 	if err != nil {
 		return nil, nil, err
@@ -1099,13 +1099,13 @@ func (s *MusicStore) UpsertWYPlaylistMeta(userID int64, sourceID, name, coverURL
 			CoverURL:   coverURL,
 			SourceType: "wy",
 			SourceID:   sourceID,
-			Visibility: "family",
+			Visibility: "private",
 			UpdatedAt:  now,
 		}, nil
 	}
 	res, err := s.db.Exec(`
 		INSERT INTO playlists(user_id, name, cover_url, source_type, source_id, visibility, updated_at)
-		VALUES(?, ?, ?, 'wy', ?, 'family', ?)
+		VALUES(?, ?, ?, 'wy', ?, 'private', ?)
 	`, userID, name, coverURL, sourceID, now)
 	if err != nil {
 		return nil, err
@@ -1118,7 +1118,7 @@ func (s *MusicStore) UpsertWYPlaylistMeta(userID int64, sourceID, name, coverURL
 		CoverURL:   coverURL,
 		SourceType: "wy",
 		SourceID:   sourceID,
-		Visibility: "family",
+		Visibility: "private",
 		UpdatedAt:  now,
 	}, nil
 }
