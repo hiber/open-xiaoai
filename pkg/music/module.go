@@ -602,6 +602,14 @@ func (m *Module) applyDefaultStoryContext(intent PlayIntent) PlayIntent {
 }
 
 func (m *Module) handlePlay(keyword string) bool {
+	kwTrim := strings.TrimSpace(keyword)
+	if (kwTrim == "每日推荐" || kwTrim == "日推" || kwTrim == "今日推荐") && m.hubHooks != nil && m.hubHooks.FetchDailyRecommend != nil {
+		if tracks, err := m.hubHooks.FetchDailyRecommend(); err == nil && len(tracks) > 0 {
+			log.Printf("🎵 [music/hub] 语音命中每日推荐 (%d 首)", len(tracks))
+			_ = m.PlayTracksOnSpeaker(tracks, 0, fmt.Sprintf("好的，播放今日每日推荐，共%d首歌", len(tracks)))
+			return true
+		}
+	}
 	if plName, ok := parsePlaylistVoiceQuery(keyword); ok && m.hubHooks != nil && m.hubHooks.LookupPlaylist != nil {
 		if matchedName, tracks, found := m.hubHooks.LookupPlaylist(plName); found && len(tracks) > 0 {
 			log.Printf("🎵 [music/hub] 语音命中歌单 %q (%d 首)", matchedName, len(tracks))

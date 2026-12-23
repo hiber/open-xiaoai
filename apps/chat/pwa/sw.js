@@ -1,4 +1,4 @@
-const CACHE = 'xiaoai-music-pwa-v2';
+const CACHE = 'xiaoai-music-pwa-v3';
 const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {

@@ -87,6 +87,16 @@ type HubHistoryItem struct {
 	Track    HubTrack `json:"track"`
 }
 
+// NetEaseBinding 记录家庭成员绑定的网易云音乐账号（Cookie 仅存服务端，不对外序列化）。
+type NetEaseBinding struct {
+	UserID     int64  `json:"user_id"`
+	WYUID      string `json:"wy_uid"`
+	WYNickname string `json:"wy_nickname"`
+	WYAvatar   string `json:"wy_avatar,omitempty"`
+	WYCookie   string `json:"-"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
 type MusicStore struct {
 	db *sql.DB
 }
@@ -181,6 +191,15 @@ func initMusicStoreSchema(db *sql.DB) error {
 			FOREIGN KEY (track_key) REFERENCES tracks(track_key) ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_history_user_time ON play_history(user_id, id DESC);`,
+		`CREATE TABLE IF NOT EXISTS user_netease_bindings (
+			user_id INTEGER PRIMARY KEY,
+			wy_uid TEXT NOT NULL,
+			wy_nickname TEXT NOT NULL,
+			wy_avatar TEXT NOT NULL DEFAULT '',
+			wy_cookie TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -689,4 +708,40 @@ func (s *MusicStore) ListHistory(userID int64, limit int) ([]HubHistoryItem, err
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *MusicStore) UpsertNetEaseBinding(b NetEaseBinding) (*NetEaseBinding, error) {
+	now := time.Now().Format(time.RFC3339)
+	b.UpdatedAt = now
+	_, err := s.db.Exec(`
+		INSERT INTO user_netease_bindings(user_id, wy_uid, wy_nickname, wy_avatar, wy_cookie, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id) DO UPDATE SET
+			wy_uid = excluded.wy_uid,
+			wy_nickname = excluded.wy_nickname,
+			wy_avatar = excluded.wy_avatar,
+			wy_cookie = excluded.wy_cookie,
+			updated_at = excluded.updated_at
+	`, b.UserID, strings.TrimSpace(b.WYUID), strings.TrimSpace(b.WYNickname), strings.TrimSpace(b.WYAvatar), strings.TrimSpace(b.WYCookie), now)
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+func (s *MusicStore) GetNetEaseBinding(userID int64) (*NetEaseBinding, error) {
+	var b NetEaseBinding
+	err := s.db.QueryRow(`
+		SELECT user_id, wy_uid, wy_nickname, wy_avatar, wy_cookie, updated_at
+		FROM user_netease_bindings WHERE user_id = ?
+	`, userID).Scan(&b.UserID, &b.WYUID, &b.WYNickname, &b.WYAvatar, &b.WYCookie, &b.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+func (s *MusicStore) DeleteNetEaseBinding(userID int64) error {
+	_, err := s.db.Exec(`DELETE FROM user_netease_bindings WHERE user_id = ?`, userID)
+	return err
 }

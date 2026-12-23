@@ -29,10 +29,11 @@ type SpeakerPlaybackSnapshot struct {
 
 // HubHooks 允许上层（apps/chat 的多用户 SQLite Hub）挂接语音歌单、收藏与历史回调。
 type HubHooks struct {
-	LookupPlaylist func(name string) (playlistName string, tracks []BridgeTrack, ok bool)
-	OnTrackPlayed  func(track BridgeTrack)
-	AddFavorite    func(track BridgeTrack) error
-	ListFavorites  func() ([]BridgeTrack, error)
+	LookupPlaylist      func(name string) (playlistName string, tracks []BridgeTrack, ok bool)
+	FetchDailyRecommend func() ([]BridgeTrack, error)
+	OnTrackPlayed       func(track BridgeTrack)
+	AddFavorite         func(track BridgeTrack) error
+	ListFavorites       func() ([]BridgeTrack, error)
 }
 
 func (m *Module) SetHubHooks(hooks *HubHooks) {

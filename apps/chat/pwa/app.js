@@ -1,6 +1,8 @@
 (() => {
   const state = {
     user: null,
+    wyBinding: null,
+    qrTimer: null,
     queue: [],
     queueIndex: -1,
     playlists: [],
@@ -64,6 +66,7 @@
     $('app-screen').classList.remove('hidden');
     const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : '';
     $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
+    loadNetEaseBinding();
     loadDiscover(state.discoverCat);
     loadPlaylists();
   }
@@ -533,21 +536,186 @@
     };
   });
 
+  // --- NetEase QR Auth & Binding ---
+  function stopQRPoll() {
+    if (state.qrTimer) {
+      clearInterval(state.qrTimer);
+      state.qrTimer = null;
+    }
+  }
+
+  async function loadNetEaseBinding() {
+    try {
+      const d = await api('/api/v1/netease/binding');
+      state.wyBinding = d.bound ? d.binding : null;
+      const btn = $('btn-open-wy-auth');
+      if (state.wyBinding) {
+        btn.textContent = `☁️ ${state.wyBinding.wy_nickname}`;
+        $('daily-banner').classList.remove('hidden');
+        $('daily-banner-sub').textContent = `${state.wyBinding.wy_nickname} 的网易云日推 · 小爱可说“播放每日推荐”`;
+      } else {
+        btn.textContent = '绑定网易云';
+        $('daily-banner').classList.add('hidden');
+      }
+    } catch {}
+  }
+
+  async function startWYQRFlow() {
+    stopQRPoll();
+    $('wy-bound-pane').classList.add('hidden');
+    $('wy-qr-pane').classList.remove('hidden');
+    $('wy-qr-img').src = '';
+    $('wy-qr-status').textContent = '正在生成二维码...';
+    try {
+      const d = await api('/api/v1/netease/qr/create', { method: 'POST', body: '{}' });
+      $('wy-qr-img').src = d.qr_img;
+      $('wy-qr-status').textContent = '等待网易云 App 扫码...';
+      const key = d.key;
+      state.qrTimer = setInterval(async () => {
+        try {
+          const st = await api(`/api/v1/netease/qr/check?key=${encodeURIComponent(key)}`);
+          if (st.code === 801) {
+            $('wy-qr-status').textContent = '等待网易云 App 扫码...';
+          } else if (st.code === 802) {
+            $('wy-qr-status').textContent = `已扫码（${st.nickname || ''}），请在手机网易云点击确认登录`;
+          } else if (st.code === 800) {
+            stopQRPoll();
+            $('wy-qr-status').textContent = '二维码已过期，请点击下方「刷新二维码」';
+          } else if (st.code === 803) {
+            stopQRPoll();
+            $('wy-qr-status').textContent = '✅ 绑定成功！';
+            toast('网易云账号绑定成功');
+            await loadNetEaseBinding();
+            $('wy-auth-modal').classList.add('hidden');
+          }
+        } catch (err) {
+          stopQRPoll();
+          $('wy-qr-status').textContent = '查询失败: ' + err.message;
+        }
+      }, 2000);
+    } catch (e) {
+      $('wy-qr-status').textContent = '生成失败: ' + e.message;
+    }
+  }
+
+  $('btn-open-wy-auth').onclick = () => {
+    $('wy-auth-modal').classList.remove('hidden');
+    if (state.wyBinding) {
+      stopQRPoll();
+      $('wy-qr-pane').classList.add('hidden');
+      $('wy-bound-pane').classList.remove('hidden');
+      $('wy-bound-avatar').src = state.wyBinding.wy_avatar || '/icon.svg';
+      $('wy-bound-nick').textContent = state.wyBinding.wy_nickname;
+      $('wy-bound-uid').textContent = `网易云 UID: ${state.wyBinding.wy_uid}`;
+    } else {
+      startWYQRFlow();
+    }
+  };
+  $('btn-close-wy-auth').onclick = () => { stopQRPoll(); $('wy-auth-modal').classList.add('hidden'); };
+  $('btn-refresh-qr').onclick = startWYQRFlow;
+  $('btn-rebind-wy').onclick = startWYQRFlow;
+  $('btn-unbind-wy').onclick = async () => {
+    if (!confirm('确定解除当前用户的网易云账号绑定？')) return;
+    await api('/api/v1/netease/binding', { method: 'DELETE' });
+    toast('已解除绑定');
+    await loadNetEaseBinding();
+    $('wy-auth-modal').classList.add('hidden');
+  };
+
+  $('daily-banner').onclick = async () => {
+    $('discover-home').classList.add('hidden');
+    $('search-results').classList.add('hidden');
+    const detail = $('discover-detail');
+    detail.classList.remove('hidden');
+    detail.innerHTML = '<div class="card muted small">正在拉取你的网易云每日推荐...</div>';
+    try {
+      const d = await api('/api/v1/netease/daily');
+      const tracks = d.tracks || [];
+      detail.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'section-head';
+      head.innerHTML = `<button class="btn small" id="btn-back-disc">← 返回发现</button><span class="muted small">共 ${tracks.length} 首</span>`;
+      detail.appendChild(head);
+      $('btn-back-disc').onclick = showDiscoverHome;
+
+      const hero = document.createElement('div');
+      hero.className = 'detail-hero';
+      hero.innerHTML = `
+        <img class="detail-cover" src="${esc((d.binding && d.binding.wy_avatar) || '/icon.svg')}" alt="" />
+        <div class="detail-info">
+          <div class="detail-title">📅 今日每日推荐</div>
+          <div class="muted small">基于 ${esc((d.binding && d.binding.wy_nickname) || '已绑定账号')} 的网易云口味实时生成</div>
+        </div>
+      `;
+      detail.appendChild(hero);
+      if (tracks.length) detail.appendChild(makePlayAllBar(tracks, `好的，播放今日每日推荐，共${tracks.length}首歌`));
+      const listBox = document.createElement('div');
+      detail.appendChild(listBox);
+      renderTracks(listBox, tracks);
+    } catch (e) {
+      detail.innerHTML = `<div class="section-head"><button class="btn small" id="btn-back-disc">← 返回发现</button></div><div class="card error-text">${esc(e.message)}</div>`;
+      $('btn-back-disc').onclick = showDiscoverHome;
+    }
+  };
+
   // --- NetEase Import Modal ---
-  $('btn-open-import').onclick = () => $('import-modal').classList.remove('hidden');
+  function renderWYPlaylistPicker(box, pls, cookie) {
+    box.innerHTML = '';
+    pls.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'track-row';
+      const tag = p.is_liked ? '喜欢' : (p.is_created ? '自建' : '收藏');
+      row.innerHTML = `
+        <div class="track-meta">
+          <div class="track-name">${esc(p.name)} <span class="badge">${tag}</span></div>
+          <div class="track-sub">${p.track_count} 首 · ID:${p.id}</div>
+        </div>
+        <div class="track-actions">
+          <button class="btn small primary" data-imp="playlist">导歌单</button>
+          ${p.is_liked ? '<button class="btn small" data-imp="favorites">导收藏</button>' : ''}
+        </div>
+      `;
+      row.querySelector('[data-imp="playlist"]').onclick = () => importWYPlaylist(p.id, cookie, 'playlist');
+      const favBtn = row.querySelector('[data-imp="favorites"]');
+      if (favBtn) favBtn.onclick = () => importWYPlaylist(p.id, cookie, 'favorites');
+      box.appendChild(row);
+    });
+  }
+
+  async function loadMyWYPlaylists() {
+    const box = $('wy-my-playlists');
+    if (!state.wyBinding) {
+      $('imp-mine-tip').textContent = '尚未绑定网易云账号，请先点击顶栏「绑定网易云」扫码，或切换到「按 UID 导入」。';
+      box.innerHTML = '';
+      return;
+    }
+    $('imp-mine-tip').textContent = `正在拉取 ${state.wyBinding.wy_nickname} 的全部歌单（含私密喜欢的音乐）...`;
+    try {
+      const d = await api('/api/v1/netease/my-playlists');
+      const pls = d.playlists || [];
+      $('imp-mine-tip').textContent = `${state.wyBinding.wy_nickname} 共有 ${pls.length} 个歌单，点击右侧即可导入：`;
+      renderWYPlaylistPicker(box, pls, '');
+    } catch (e) {
+      $('imp-mine-tip').textContent = '拉取失败: ' + e.message;
+    }
+  }
+
+  function switchImportTab(mode) {
+    ['mine', 'uid', 'pl'].forEach((m) => {
+      $(`imp-${m}-pane`).classList.toggle('hidden', m !== mode);
+      $(`imp-mode-${m}`).classList.toggle('primary', m === mode);
+    });
+    if (mode === 'mine') loadMyWYPlaylists();
+  }
+
+  $('btn-open-import').onclick = () => {
+    $('import-modal').classList.remove('hidden');
+    switchImportTab(state.wyBinding ? 'mine' : 'uid');
+  };
   $('btn-close-import').onclick = () => $('import-modal').classList.add('hidden');
-  $('imp-mode-uid').onclick = () => {
-    $('imp-uid-pane').classList.remove('hidden');
-    $('imp-pl-pane').classList.add('hidden');
-    $('imp-mode-uid').classList.add('primary');
-    $('imp-mode-pl').classList.remove('primary');
-  };
-  $('imp-mode-pl').onclick = () => {
-    $('imp-pl-pane').classList.remove('hidden');
-    $('imp-uid-pane').classList.add('hidden');
-    $('imp-mode-pl').classList.add('primary');
-    $('imp-mode-uid').classList.remove('primary');
-  };
+  $('imp-mode-mine').onclick = () => switchImportTab('mine');
+  $('imp-mode-uid').onclick = () => switchImportTab('uid');
+  $('imp-mode-pl').onclick = () => switchImportTab('pl');
 
   $('btn-fetch-wy-user').onclick = async () => {
     const uid = $('wy-uid-input').value.trim();
@@ -558,27 +726,7 @@
       const d = await api('/api/v1/import/netease/user', { method: 'POST', body: JSON.stringify({ uid, cookie }) });
       const pls = d.playlists || [];
       $('import-status').textContent = `找到 ${pls.length} 个歌单，点击右侧按钮导入：`;
-      const box = $('wy-user-playlists');
-      box.innerHTML = '';
-      pls.forEach((p) => {
-        const row = document.createElement('div');
-        row.className = 'track-row';
-        const tag = p.is_liked ? '喜欢' : (p.is_created ? '自建' : '收藏');
-        row.innerHTML = `
-          <div class="track-meta">
-            <div class="track-name">${esc(p.name)} <span class="badge">${tag}</span></div>
-            <div class="track-sub">${p.track_count} 首 · ID:${p.id}</div>
-          </div>
-          <div class="track-actions">
-            <button class="btn small primary" data-imp="playlist">导歌单</button>
-            ${p.is_liked ? '<button class="btn small" data-imp="favorites">导收藏</button>' : ''}
-          </div>
-        `;
-        row.querySelector('[data-imp="playlist"]').onclick = () => importWYPlaylist(p.id, cookie, 'playlist');
-        const favBtn = row.querySelector('[data-imp="favorites"]');
-        if (favBtn) favBtn.onclick = () => importWYPlaylist(p.id, cookie, 'favorites');
-        box.appendChild(row);
-      });
+      renderWYPlaylistPicker($('wy-user-playlists'), pls, cookie);
     } catch (e) {
       $('import-status').textContent = '拉取失败: ' + e.message;
     }

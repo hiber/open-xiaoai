@@ -194,8 +194,18 @@ main { padding: 14px 14px calc(146px + env(safe-area-inset-bottom)); max-width: 
   background: var(--card); border: 1px solid var(--border); border-radius: 20px;
   padding: 18px;
 }
-.import-tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+.import-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .wy-list { margin-top: 10px; max-height: 42vh; overflow-y: auto; }
+
+.daily-card {
+  background: linear-gradient(135deg, rgba(59,130,246,.22), rgba(139,92,246,.22));
+  border-color: rgba(96,165,250,.45);
+}
+.qr-box { text-align: center; padding: 8px 0; }
+.qr-img {
+  width: 210px; height: 210px; border-radius: 14px; background: #fff; padding: 8px;
+  display: inline-block; object-fit: contain;
+}
 
 .toast {
   position: fixed; left: 50%; top: calc(70px + env(safe-area-inset-top)); transform: translateX(-50%);

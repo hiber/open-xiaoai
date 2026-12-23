@@ -18,6 +18,7 @@ import (
 
 	lxgo "github.com/cxjava/open-xiaoai/pkg/lx-go"
 	"github.com/cxjava/open-xiaoai/pkg/music"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 //go:embed pwa/*
@@ -95,6 +96,13 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	// 歌单 CRUD 与同步
 	mux.HandleFunc("/api/v1/playlists", p.withAuth(p.handlePlaylists))
 	mux.HandleFunc("/api/v1/playlists/", p.withAuth(p.handlePlaylistSub))
+
+	// 网易云扫码登录绑定与个性化日推
+	mux.HandleFunc("/api/v1/netease/binding", p.withAuth(p.handleNetEaseBinding))
+	mux.HandleFunc("/api/v1/netease/qr/create", p.withAuth(p.handleNetEaseQRCreate))
+	mux.HandleFunc("/api/v1/netease/qr/check", p.withAuth(p.handleNetEaseQRCheck))
+	mux.HandleFunc("/api/v1/netease/my-playlists", p.withAuth(p.handleNetEaseMyPlaylists))
+	mux.HandleFunc("/api/v1/netease/daily", p.withAuth(p.handleNetEaseDaily))
 
 	// 网易云歌单/用户导入
 	mux.HandleFunc("/api/v1/import/netease/user", p.withAuth(p.handleImportWYUser))
@@ -513,7 +521,13 @@ func (p *pwaServer) handlePlaylistSub(w http.ResponseWriter, r *http.Request, u 
 			writePWAError(w, http.StatusBadRequest, "仅支持同步网易云导入的歌单")
 			return
 		}
-		detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), pl.SourceID, req.Cookie)
+		cookie := strings.TrimSpace(req.Cookie)
+		if cookie == "" {
+			if b, err := p.store.GetNetEaseBinding(u.ID); err == nil && b != nil {
+				cookie = b.WYCookie
+			}
+		}
+		detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), pl.SourceID, cookie)
 		if err != nil {
 			writePWAError(w, http.StatusBadGateway, err.Error())
 			return
@@ -527,6 +541,131 @@ func (p *pwaServer) handlePlaylistSub(w http.ResponseWriter, r *http.Request, u 
 	default:
 		writePWAError(w, http.StatusNotFound, "接口不存在")
 	}
+}
+
+// --- NetEase QR Login, Binding & Daily Recommend ---
+
+func (p *pwaServer) handleNetEaseBinding(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	switch r.Method {
+	case http.MethodGet:
+		b, err := p.store.GetNetEaseBinding(u.ID)
+		if err != nil {
+			writePWAJSON(w, http.StatusOK, map[string]any{"bound": false})
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"bound": true, "binding": b})
+	case http.MethodDelete:
+		if err := p.store.DeleteNetEaseBinding(u.ID); err != nil {
+			writePWAError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+	}
+}
+
+func (p *pwaServer) handleNetEaseQRCreate(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	unikey, qrURL, err := lxgo.CreateWYQRKey(r.Context())
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	pngBytes, err := qrcode.Encode(qrURL, qrcode.Medium, 260)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, "生成二维码失败: "+err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"key":    unikey,
+		"qr_url": qrURL,
+		"qr_img": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+	})
+}
+
+func (p *pwaServer) handleNetEaseQRCheck(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	res, err := lxgo.CheckWYQRStatus(r.Context(), key)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if res.Code == 803 {
+		if strings.TrimSpace(res.Cookie) == "" {
+			writePWAError(w, http.StatusBadGateway, "登录成功但未获取到 Cookie，请重试")
+			return
+		}
+		info, err := lxgo.FetchWYAccountInfo(r.Context(), res.Cookie)
+		if err != nil {
+			writePWAError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		saved, err := p.store.UpsertNetEaseBinding(NetEaseBinding{
+			UserID:     u.ID,
+			WYUID:      info.UID,
+			WYNickname: info.Nickname,
+			WYAvatar:   info.AvatarURL,
+			WYCookie:   res.Cookie,
+		})
+		if err != nil {
+			writePWAError(w, http.StatusInternalServerError, "保存绑定信息失败: "+err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{
+			"code":    803,
+			"message": "绑定成功",
+			"binding": saved,
+		})
+		return
+	}
+	writePWAJSON(w, http.StatusOK, res)
+}
+
+func (p *pwaServer) handleNetEaseMyPlaylists(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	b, err := p.store.GetNetEaseBinding(u.ID)
+	if err != nil {
+		writePWAError(w, http.StatusBadRequest, "请先扫码绑定网易云账号")
+		return
+	}
+	list, err := lxgo.FetchWYUserPlaylists(r.Context(), b.WYUID, b.WYCookie)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"binding": b, "playlists": list})
+}
+
+func (p *pwaServer) handleNetEaseDaily(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	b, err := p.store.GetNetEaseBinding(u.ID)
+	if err != nil {
+		writePWAError(w, http.StatusBadRequest, "请先扫码绑定网易云账号")
+		return
+	}
+	tracks, err := lxgo.FetchWYDailyRecommend(r.Context(), b.WYCookie)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"binding": b,
+		"tracks":  wyTracksToHub(tracks),
+	})
 }
 
 // --- NetEase Import ---
@@ -566,7 +705,13 @@ func (p *pwaServer) handleImportWYPlaylist(w http.ResponseWriter, r *http.Reques
 		writePWAError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), req.PlaylistID, req.Cookie)
+	cookie := strings.TrimSpace(req.Cookie)
+	if cookie == "" {
+		if b, err := p.store.GetNetEaseBinding(u.ID); err == nil && b != nil {
+			cookie = b.WYCookie
+		}
+	}
+	detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), req.PlaylistID, cookie)
 	if err != nil {
 		writePWAError(w, http.StatusBadGateway, err.Error())
 		return

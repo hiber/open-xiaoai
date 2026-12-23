@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	lxgo "github.com/cxjava/open-xiaoai/pkg/lx-go"
 	"github.com/cxjava/open-xiaoai/pkg/music"
 )
 
@@ -123,6 +124,27 @@ func (a *appRuntime) attachMusicHubHooks(mod *music.Module) {
 				return "", nil, false
 			}
 			return pl.Name, hubToBridgeTracks(tracks), true
+		},
+		FetchDailyRecommend: func() ([]music.BridgeTrack, error) {
+			u, ok := a.resolveActiveVoiceUser()
+			if !ok {
+				return nil, nil
+			}
+			a.mu.RLock()
+			store := a.musicStore
+			a.mu.RUnlock()
+			if store == nil {
+				return nil, nil
+			}
+			b, err := store.GetNetEaseBinding(u.ID)
+			if err != nil || b == nil || b.WYCookie == "" {
+				return nil, err
+			}
+			tracks, err := lxgo.FetchWYDailyRecommend(context.Background(), b.WYCookie)
+			if err != nil {
+				return nil, err
+			}
+			return hubToBridgeTracks(wyTracksToHub(tracks)), nil
 		},
 		AddFavorite: func(tr music.BridgeTrack) error {
 			u, ok := a.resolveActiveVoiceUser()

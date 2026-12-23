@@ -66,4 +66,28 @@ func TestMusicStoreMultiUserAndNetEaseSync(t *testing.T) {
 	if err != nil || len(hist) != 1 || hist[0].Device != "xiaoai" {
 		t.Fatalf("ListHistory: %v %+v", err, hist)
 	}
+
+	// NetEase account binding per user
+	b, err := store.UpsertNetEaseBinding(NetEaseBinding{
+		UserID:     dad.ID,
+		WYUID:      "12345",
+		WYNickname: "老爸的网易云",
+		WYCookie:   "MUSIC_U=secret_token",
+	})
+	if err != nil || b.WYUID != "12345" {
+		t.Fatalf("UpsertNetEaseBinding: %v %+v", err, b)
+	}
+	gotB, err := store.GetNetEaseBinding(dad.ID)
+	if err != nil || gotB.WYCookie != "MUSIC_U=secret_token" || gotB.WYNickname != "老爸的网易云" {
+		t.Fatalf("GetNetEaseBinding dad: %v %+v", err, gotB)
+	}
+	if _, err := store.GetNetEaseBinding(vpUser.ID); err == nil {
+		t.Fatalf("expected kid user to have no binding")
+	}
+	if err := store.DeleteNetEaseBinding(dad.ID); err != nil {
+		t.Fatalf("DeleteNetEaseBinding: %v", err)
+	}
+	if _, err := store.GetNetEaseBinding(dad.ID); err == nil {
+		t.Fatalf("expected binding deleted")
+	}
 }

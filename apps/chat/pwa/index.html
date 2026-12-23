@@ -35,7 +35,8 @@
         <div id="user-badge" class="sub"></div>
       </div>
       <div class="topbar-actions">
-        <button id="btn-open-import" class="btn small primary">导入网易云</button>
+        <button id="btn-open-wy-auth" class="btn small">绑定网易云</button>
+        <button id="btn-open-import" class="btn small primary">导入</button>
         <button id="btn-logout" class="btn small ghost">退出</button>
       </div>
     </header>
@@ -49,6 +50,13 @@
         </form>
 
         <div id="discover-home">
+          <div id="daily-banner" class="pl-card daily-card hidden">
+            <div>
+              <strong>📅 今日每日推荐</strong>
+              <div id="daily-banner-sub" class="muted small">来自已绑定的网易云账号 · 小爱可说“播放每日推荐”</div>
+            </div>
+            <span>›</span>
+          </div>
           <div class="section-head">
             <h2>官方榜单</h2>
             <span class="muted small">点击查看并整表播放</span>
@@ -133,10 +141,15 @@
         <button id="btn-close-import" class="btn small ghost">关闭</button>
       </div>
       <div class="import-tabs">
-        <button class="btn small primary" id="imp-mode-uid">按用户 UID 批量导入</button>
-        <button class="btn small" id="imp-mode-pl">按歌单链接/ID 导入</button>
+        <button class="btn small primary" id="imp-mode-mine">我的网易云</button>
+        <button class="btn small" id="imp-mode-uid">按 UID 导入</button>
+        <button class="btn small" id="imp-mode-pl">按链接/ID</button>
       </div>
-      <div id="imp-uid-pane">
+      <div id="imp-mine-pane">
+        <p id="imp-mine-tip" class="muted small">已绑定网易云账号可直接一键拉取私密「我喜欢的音乐」和全部自建歌单：</p>
+        <div id="wy-my-playlists" class="wy-list"></div>
+      </div>
+      <div id="imp-uid-pane" class="hidden">
         <p class="muted small">输入网易云 UID 或个人主页链接（公开自建歌单与“喜欢的音乐”免登录直接拉取）：</p>
         <div class="row">
           <input id="wy-uid-input" type="text" placeholder="网易云 UID 或主页链接" />
@@ -155,6 +168,36 @@
         </div>
       </div>
       <p id="import-status" class="muted small"></p>
+    </div>
+  </div>
+
+  <!-- 网易云扫码绑定弹窗 -->
+  <div id="wy-auth-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="section-head">
+        <h3>绑定网易云音乐账号</h3>
+        <button id="btn-close-wy-auth" class="btn small ghost">关闭</button>
+      </div>
+      <div id="wy-bound-pane" class="hidden">
+        <div class="detail-hero">
+          <img id="wy-bound-avatar" class="detail-cover" src="/icon.svg" alt="" />
+          <div class="detail-info">
+            <div id="wy-bound-nick" class="detail-title"></div>
+            <div id="wy-bound-uid" class="muted small"></div>
+          </div>
+        </div>
+        <p class="muted small">已绑定到当前家庭用户：可一键导入私密歌单、同步「我喜欢的音乐」，并在发现页或对小爱说「播放每日推荐」。</p>
+        <div class="row">
+          <button id="btn-rebind-wy" class="btn primary full">重新扫码换绑</button>
+          <button id="btn-unbind-wy" class="btn danger full">解除绑定</button>
+        </div>
+      </div>
+      <div id="wy-qr-pane" class="qr-box">
+        <img id="wy-qr-img" class="qr-img" src="" alt="网易云登录二维码" />
+        <div id="wy-qr-status" class="small" style="margin:10px 0">正在生成二维码...</div>
+        <p class="muted small">打开网易云音乐 App → 扫一扫确认登录（单台手机可长按保存二维码后在网易云相册扫码）</p>
+        <button id="btn-refresh-qr" class="btn small">刷新二维码</button>
+      </div>
     </div>
   </div>
 
