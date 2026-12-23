@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestDefaultConfigInterruptsStopWordsWithoutCallingAI(t *testing.T) {
 	cfg := defaultConfig()
@@ -81,5 +84,31 @@ func TestCustomReplyRequiresSynchronousStopBeforePlayback(t *testing.T) {
 	}
 	if cfg.shouldStopTTSBeforeHandling("豆包讲个故事") {
 		t.Fatal("expected normal AI request to keep asynchronous stop_tts")
+	}
+}
+
+func TestIsInQuietHours(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	mk := func(h, m int) time.Time { return time.Date(2026, 12, 23, h, m, 0, 0, loc) }
+
+	cases := []struct {
+		spec string
+		at   time.Time
+		want bool
+	}{
+		{"21:00-08:00", mk(20, 59), false},
+		{"21:00-08:00", mk(21, 0), true},
+		{"21:00-08:00", mk(23, 30), true},
+		{"21:00-08:00", mk(2, 15), true},
+		{"21:00-08:00", mk(7, 59), true},
+		{"21:00-08:00", mk(8, 0), false},
+		{"12:30-14:00", mk(13, 0), true},
+		{"12:30-14:00", mk(14, 0), false},
+		{"", mk(22, 0), false},
+	}
+	for _, tc := range cases {
+		if got := isInQuietHours(tc.at, tc.spec); got != tc.want {
+			t.Errorf("isInQuietHours(%s, %q) = %v, want %v", tc.at.Format("15:04"), tc.spec, got, tc.want)
+		}
 	}
 }

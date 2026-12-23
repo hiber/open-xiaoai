@@ -179,9 +179,14 @@ func initConnection(conn *websocket.Conn, r *http.Request, app *appRuntime) (rep
 	// 配置 greeting: "" 可以彻底关掉欢迎语（不再回退到 "已连接"）。
 	go func() {
 		time.Sleep(2 * time.Second)
-		greeting := app.Config().Greeting
+		cfg := app.Config()
+		greeting := cfg.Greeting
 		if greeting == "" {
 			log.Printf("🔕 跳过欢迎语：greeting 为空")
+			return
+		}
+		if cfg.IsGreetingQuietAt(time.Now()) {
+			log.Printf("🔕 跳过欢迎语：当前处于静默时段 (%s)", cfg.GreetingQuietHours)
 			return
 		}
 		log.Printf("👋 播放欢迎语: %q", greeting)

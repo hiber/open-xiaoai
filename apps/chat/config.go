@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cxjava/open-xiaoai/pkg/music"
 	"gopkg.in/yaml.v3"
@@ -64,9 +66,10 @@ type AppConfig struct {
 	Context        ContextConfig   `yaml:"context"`
 	Interrupt      InterruptConfig `yaml:"interrupt"`
 	CallAIKeywords []string        `yaml:"call_ai_keywords"`
-	CustomReplies  []CustomReply   `yaml:"custom_replies"`
-	Greeting       string          `yaml:"greeting"`
-	ErrorMessage   string          `yaml:"error_message"`
+	CustomReplies      []CustomReply   `yaml:"custom_replies"`
+	Greeting           string          `yaml:"greeting"`
+	GreetingQuietHours string          `yaml:"greeting_quiet_hours"`
+	ErrorMessage       string          `yaml:"error_message"`
 	// ReplyPrefix 在 AI 第一句 TTS 之前播一段固定前缀，用于让用户区分
 	// "这是 AI 在说" vs "这是小爱原生回复 / 音乐 / 系统提示音"。
 	// 空字符串 = 关闭该前缀。配置文件未设置时使用默认值（见 defaultConfig）。
@@ -110,10 +113,11 @@ func defaultConfig() *AppConfig {
 			MatchMode:    "prefix",
 			KwsInterrupt: true,
 		},
-		CallAIKeywords: []string{"请", "你"},
-		Greeting:       "已连接",
-		ErrorMessage:   "出错了，请稍后再试吧！",
-		ReplyPrefix:    "AI回复",
+		CallAIKeywords:     []string{"请", "你"},
+		Greeting:           "已连接",
+		GreetingQuietHours: "21:00-08:00",
+		ErrorMessage:       "出错了，请稍后再试吧！",
+		ReplyPrefix:        "AI回复",
 	}
 }
 
@@ -236,4 +240,50 @@ func (c *AppConfig) interruptKeyword(userText string) string {
 		}
 	}
 	return ""
+}
+
+// IsGreetingQuietAt 判断给定时间是否落在欢迎语静默时段内（按 prompt.timezone 计算，默认 Asia/Shanghai）。
+func (c *AppConfig) IsGreetingQuietAt(now time.Time) bool {
+	if c == nil || strings.TrimSpace(c.GreetingQuietHours) == "" {
+		return false
+	}
+	tz := strings.TrimSpace(c.Prompt.Timezone)
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	if loc, err := time.LoadLocation(tz); err == nil {
+		now = now.In(loc)
+	}
+	return isInQuietHours(now, c.GreetingQuietHours)
+}
+
+func isInQuietHours(now time.Time, spec string) bool {
+	parts := strings.Split(strings.TrimSpace(spec), "-")
+	if len(parts) != 2 {
+		return false
+	}
+	startMin, ok1 := parseHHMM(parts[0])
+	endMin, ok2 := parseHHMM(parts[1])
+	if !ok1 || !ok2 || startMin == endMin {
+		return false
+	}
+	cur := now.Hour()*60 + now.Minute()
+	if startMin < endMin {
+		return cur >= startMin && cur < endMin
+	}
+	// 跨午夜时段，如 21:00-08:00
+	return cur >= startMin || cur < endMin
+}
+
+func parseHHMM(s string) (int, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
 }
