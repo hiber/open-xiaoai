@@ -20,10 +20,13 @@ const defaultMusicHubDBPath = "data/music_hub.db"
 
 // PWAConfig 控制家庭音乐中心（PWA + 多用户 SQLite + 声纹共享）。
 type PWAConfig struct {
-	Enabled       *bool           `yaml:"enabled,omitempty"`
-	DBPath        string          `yaml:"db_path,omitempty"`
-	SessionSecret string          `yaml:"session_secret,omitempty"`
-	Users         []PWAUserConfig `yaml:"users,omitempty"`
+	Enabled            *bool           `yaml:"enabled,omitempty"`
+	DBPath             string          `yaml:"db_path,omitempty"`
+	SessionSecret      string          `yaml:"session_secret,omitempty"`
+	AllowNetEaseSignup *bool           `yaml:"allow_netease_signup,omitempty"`
+	InviteCode         string          `yaml:"invite_code,omitempty"`
+	AllowedNetEaseUIDs []string        `yaml:"allowed_netease_uids,omitempty"`
+	Users              []PWAUserConfig `yaml:"users,omitempty"`
 }
 
 func (c PWAConfig) IsEnabled() bool {
@@ -31,6 +34,39 @@ func (c PWAConfig) IsEnabled() bool {
 		return true
 	}
 	return *c.Enabled
+}
+
+func (c PWAConfig) IsNetEaseSignupAllowed() bool {
+	if c.AllowNetEaseSignup == nil {
+		return true
+	}
+	return *c.AllowNetEaseSignup
+}
+
+func (c PWAConfig) RequiresInviteCode() bool {
+	return strings.TrimSpace(c.InviteCode) != ""
+}
+
+func (c PWAConfig) CheckInviteCode(code string) bool {
+	want := strings.TrimSpace(c.InviteCode)
+	if want == "" {
+		return true
+	}
+	got := strings.TrimSpace(code)
+	return subtle.ConstantTimeCompare([]byte(want), []byte(got)) == 1
+}
+
+func (c PWAConfig) IsNetEaseUIDAllowed(uid string) bool {
+	if len(c.AllowedNetEaseUIDs) == 0 {
+		return true
+	}
+	uid = strings.TrimSpace(uid)
+	for _, allowed := range c.AllowedNetEaseUIDs {
+		if strings.TrimSpace(allowed) == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func (c PWAConfig) ResolvedDBPath() string {
@@ -200,6 +236,7 @@ func initMusicStoreSchema(db *sql.DB) error {
 			updated_at TEXT NOT NULL,
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_netease_bindings_wy_uid ON user_netease_bindings(wy_uid);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -234,12 +271,16 @@ func (s *MusicStore) GetOrCreateSessionSecret(override string) (string, error) {
 	return secret, nil
 }
 
-// SyncConfigUsers 将 config.yaml 中的家庭成员同步到 SQLite，并确保至少有一个默认账号。
+// SyncConfigUsers 将 config.yaml 中的家庭成员同步到 SQLite，并在数据库为空时确保至少有一个默认账号。
 func (s *MusicStore) SyncConfigUsers(users []PWAUserConfig) error {
 	now := time.Now().Format(time.RFC3339)
 	if len(users) == 0 {
+		var count int
+		if err := s.db.QueryRow(`SELECT COUNT(1) FROM users`).Scan(&count); err == nil && count > 0 {
+			return nil
+		}
 		users = []PWAUserConfig{{
-			Username:       "hiber",
+			Username:       "admin",
 			Password:       "open-xiaoai",
 			DisplayName:    "家庭默认",
 			VoiceprintName: "",
@@ -279,7 +320,7 @@ func (s *MusicStore) Authenticate(username, password string) (*HubUser, error) {
 		SELECT id, username, password_hash, display_name, voiceprint_id, voiceprint_name
 		FROM users WHERE username = ?
 	`, uname).Scan(&u.ID, &u.Username, &pwHash, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName)
-	if err != nil {
+	if err != nil || pwHash == "" {
 		return nil, errors.New("用户名或密码错误")
 	}
 	expected := hashPassword(uname, password)
@@ -712,8 +753,19 @@ func (s *MusicStore) ListHistory(userID int64, limit int) ([]HubHistoryItem, err
 
 func (s *MusicStore) UpsertNetEaseBinding(b NetEaseBinding) (*NetEaseBinding, error) {
 	now := time.Now().Format(time.RFC3339)
+	b.WYUID = strings.TrimSpace(b.WYUID)
+	b.WYNickname = strings.TrimSpace(b.WYNickname)
+	b.WYAvatar = strings.TrimSpace(b.WYAvatar)
+	b.WYCookie = strings.TrimSpace(b.WYCookie)
 	b.UpdatedAt = now
-	_, err := s.db.Exec(`
+
+	var ownerID int64
+	err := s.db.QueryRow(`SELECT user_id FROM user_netease_bindings WHERE wy_uid = ?`, b.WYUID).Scan(&ownerID)
+	if err == nil && ownerID != b.UserID {
+		return nil, errors.New("该网易云账号已绑定到其他家庭成员")
+	}
+
+	_, err = s.db.Exec(`
 		INSERT INTO user_netease_bindings(user_id, wy_uid, wy_nickname, wy_avatar, wy_cookie, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id) DO UPDATE SET
@@ -722,7 +774,7 @@ func (s *MusicStore) UpsertNetEaseBinding(b NetEaseBinding) (*NetEaseBinding, er
 			wy_avatar = excluded.wy_avatar,
 			wy_cookie = excluded.wy_cookie,
 			updated_at = excluded.updated_at
-	`, b.UserID, strings.TrimSpace(b.WYUID), strings.TrimSpace(b.WYNickname), strings.TrimSpace(b.WYAvatar), strings.TrimSpace(b.WYCookie), now)
+	`, b.UserID, b.WYUID, b.WYNickname, b.WYAvatar, b.WYCookie, now)
 	if err != nil {
 		return nil, err
 	}
@@ -739,6 +791,128 @@ func (s *MusicStore) GetNetEaseBinding(userID int64) (*NetEaseBinding, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+func (s *MusicStore) GetUserByNetEaseUID(wyUID string) (*HubUser, *NetEaseBinding, error) {
+	wyUID = strings.TrimSpace(wyUID)
+	if wyUID == "" {
+		return nil, nil, sql.ErrNoRows
+	}
+	var u HubUser
+	var b NetEaseBinding
+	err := s.db.QueryRow(`
+		SELECT u.id, u.username, u.display_name, u.voiceprint_id, u.voiceprint_name,
+		       b.user_id, b.wy_uid, b.wy_nickname, b.wy_avatar, b.wy_cookie, b.updated_at
+		FROM user_netease_bindings b
+		JOIN users u ON u.id = b.user_id
+		WHERE b.wy_uid = ?
+	`, wyUID).Scan(
+		&u.ID, &u.Username, &u.DisplayName, &u.VoiceprintID, &u.VoiceprintName,
+		&b.UserID, &b.WYUID, &b.WYNickname, &b.WYAvatar, &b.WYCookie, &b.UpdatedAt,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &u, &b, nil
+}
+
+// CreateOrUpdateNetEaseUser 通过网易云扫码登录或初始化新用户：
+// - 若该 wy_uid 已绑定到某个用户，则刷新其网易云 Cookie/昵称/头像并返回 isNew=false；
+// - 若未绑定，则在事务中创建无密码新用户 (username="wy_"+wyUID) 并写入绑定记录，返回 isNew=true。
+func (s *MusicStore) CreateOrUpdateNetEaseUser(wyUID, wyNickname, wyAvatar, wyCookie string) (*HubUser, *NetEaseBinding, bool, error) {
+	wyUID = strings.TrimSpace(wyUID)
+	wyNickname = strings.TrimSpace(wyNickname)
+	wyAvatar = strings.TrimSpace(wyAvatar)
+	wyCookie = strings.TrimSpace(wyCookie)
+	if wyUID == "" || wyCookie == "" {
+		return nil, nil, false, errors.New("缺少网易云账号信息")
+	}
+	if wyNickname == "" {
+		wyNickname = "网易云用户_" + wyUID
+	}
+
+	if existingUser, _, err := s.GetUserByNetEaseUID(wyUID); err == nil && existingUser != nil {
+		saved, err := s.UpsertNetEaseBinding(NetEaseBinding{
+			UserID:     existingUser.ID,
+			WYUID:      wyUID,
+			WYNickname: wyNickname,
+			WYAvatar:   wyAvatar,
+			WYCookie:   wyCookie,
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return existingUser, saved, false, nil
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	username := "wy_" + wyUID
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer tx.Rollback()
+
+	var userID int64
+	err = tx.QueryRow(`SELECT id FROM users WHERE username = ?`, username).Scan(&userID)
+	if err != nil {
+		res, err := tx.Exec(`
+			INSERT INTO users(username, password_hash, display_name, voiceprint_id, voiceprint_name, created_at)
+			VALUES(?, '', ?, '', '', ?)
+		`, username, wyNickname, now)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		userID, err = res.LastInsertId()
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO user_netease_bindings(user_id, wy_uid, wy_nickname, wy_avatar, wy_cookie, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id) DO UPDATE SET
+			wy_uid = excluded.wy_uid,
+			wy_nickname = excluded.wy_nickname,
+			wy_avatar = excluded.wy_avatar,
+			wy_cookie = excluded.wy_cookie,
+			updated_at = excluded.updated_at
+	`, userID, wyUID, wyNickname, wyAvatar, wyCookie, now); err != nil {
+		return nil, nil, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, false, err
+	}
+
+	u, err := s.GetUserByID(userID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	b := &NetEaseBinding{
+		UserID:     userID,
+		WYUID:      wyUID,
+		WYNickname: wyNickname,
+		WYAvatar:   wyAvatar,
+		WYCookie:   wyCookie,
+		UpdatedAt:  now,
+	}
+	return u, b, true, nil
+}
+
+func (s *MusicStore) UpdateUserProfile(userID int64, displayName, voiceprintName string) (*HubUser, error) {
+	displayName = strings.TrimSpace(displayName)
+	voiceprintName = strings.TrimSpace(voiceprintName)
+	if displayName == "" {
+		return nil, errors.New("显示名称不能为空")
+	}
+	if _, err := s.db.Exec(`
+		UPDATE users SET display_name = ?, voiceprint_name = ? WHERE id = ?
+	`, displayName, voiceprintName, userID); err != nil {
+		return nil, err
+	}
+	return s.GetUserByID(userID)
 }
 
 func (s *MusicStore) DeleteNetEaseBinding(userID int64) error {

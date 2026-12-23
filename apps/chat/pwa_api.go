@@ -43,6 +43,9 @@ type pwaServer struct {
 
 	cacheMu       sync.RWMutex
 	discoverCache map[string]discoverCacheEntry
+
+	qrRateMu    sync.Mutex
+	qrRateTimes []time.Time
 }
 
 func newPWAServer(app *appRuntime, store *MusicStore, secret string) *pwaServer {
@@ -77,7 +80,10 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	})
 
 	// 认证接口
+	mux.HandleFunc("/api/v1/auth/config", p.handleAuthConfig)
 	mux.HandleFunc("/api/v1/auth/login", p.handleLogin)
+	mux.HandleFunc("/api/v1/auth/netease/qr/create", p.handleAuthNetEaseQRCreate)
+	mux.HandleFunc("/api/v1/auth/netease/qr/check", p.handleAuthNetEaseQRCheck)
 	mux.HandleFunc("/api/v1/auth/logout", p.handleLogout)
 	mux.HandleFunc("/api/v1/auth/me", p.withAuth(p.handleMe))
 
@@ -172,6 +178,61 @@ func (p *pwaServer) withAuth(next func(http.ResponseWriter, *http.Request, *HubU
 	}
 }
 
+func (p *pwaServer) setSessionCookie(w http.ResponseWriter, r *http.Request, userID int64) {
+	exp := time.Now().Add(pwaSessionTTL).Unix()
+	token := p.signToken(userID, exp)
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     pwaSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Unix(exp, 0),
+		MaxAge:   int(pwaSessionTTL.Seconds()),
+	})
+}
+
+func (p *pwaServer) pwaConfig() PWAConfig {
+	if p.app == nil {
+		return PWAConfig{}
+	}
+	return p.app.Config().PWA
+}
+
+func (p *pwaServer) allowPublicQRCreate() bool {
+	p.qrRateMu.Lock()
+	defer p.qrRateMu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	kept := p.qrRateTimes[:0]
+	for _, ts := range p.qrRateTimes {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= 30 {
+		p.qrRateTimes = kept
+		return false
+	}
+	p.qrRateTimes = append(kept, now)
+	return true
+}
+
+func (p *pwaServer) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	cfg := p.pwaConfig()
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"netease_login":        true,
+		"allow_netease_signup": cfg.IsNetEaseSignupAllowed(),
+		"invite_code_required": cfg.RequiresInviteCode(),
+	})
+}
+
 func (p *pwaServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
@@ -190,18 +251,81 @@ func (p *pwaServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writePWAError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
-	exp := time.Now().Add(pwaSessionTTL).Unix()
-	token := p.signToken(u.ID, exp)
-	http.SetCookie(w, &http.Cookie{
-		Name:     pwaSessionCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Expires:  time.Unix(exp, 0),
-		MaxAge:   int(pwaSessionTTL.Seconds()),
-	})
+	p.setSessionCookie(w, r, u.ID)
 	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (p *pwaServer) handleAuthNetEaseQRCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	if !p.allowPublicQRCreate() {
+		writePWAError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return
+	}
+	p.serveNetEaseQRCreate(w, r)
+}
+
+func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
+	res, err := lxgo.CheckWYQRStatus(r.Context(), key)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if res.Code != 803 {
+		writePWAJSON(w, http.StatusOK, res)
+		return
+	}
+	if strings.TrimSpace(res.Cookie) == "" {
+		writePWAError(w, http.StatusBadGateway, "登录成功但未获取到 Cookie，请重试")
+		return
+	}
+	info, err := lxgo.FetchWYAccountInfo(r.Context(), res.Cookie)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	cfg := p.pwaConfig()
+	if !cfg.IsNetEaseUIDAllowed(info.UID) {
+		writePWAError(w, http.StatusForbidden, "该网易云账号不在家庭白名单中")
+		return
+	}
+	// 先检查是否已绑定过（已绑定账号可直接免邀请码登录）
+	existingUser, _, lookupErr := p.store.GetUserByNetEaseUID(info.UID)
+	if lookupErr != nil || existingUser == nil {
+		if !cfg.IsNetEaseSignupAllowed() {
+			writePWAError(w, http.StatusForbidden, "当前未开放新用户扫码注册，请联系管理员")
+			return
+		}
+		if !cfg.CheckInviteCode(inviteCode) {
+			writePWAError(w, http.StatusForbidden, "首次扫码初始化账户需要正确的家庭邀请码")
+			return
+		}
+	}
+	u, b, isNew, err := p.store.CreateOrUpdateNetEaseUser(info.UID, info.Nickname, info.AvatarURL, res.Cookie)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, "初始化账户失败: "+err.Error())
+		return
+	}
+	p.setSessionCookie(w, r, u.ID)
+	msg := "登录成功"
+	if isNew {
+		msg = "已通过网易云初始化新账户并登录"
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"code":        803,
+		"message":     msg,
+		"user":        u,
+		"binding":     b,
+		"is_new_user": isNew,
+	})
 }
 
 func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
@@ -215,8 +339,28 @@ func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
 	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (p *pwaServer) handleMe(w http.ResponseWriter, _ *http.Request, u *HubUser) {
-	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+func (p *pwaServer) handleMe(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	switch r.Method {
+	case http.MethodGet:
+		writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+	case http.MethodPatch:
+		var req struct {
+			DisplayName    string `json:"display_name"`
+			VoiceprintName string `json:"voiceprint_name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writePWAError(w, http.StatusBadRequest, "参数错误")
+			return
+		}
+		updated, err := p.store.UpdateUserProfile(u.ID, req.DisplayName, req.VoiceprintName)
+		if err != nil {
+			writePWAError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"user": updated})
+	default:
+		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+	}
 }
 
 // --- Discover (Charts & Featured Playlists) ---
@@ -565,11 +709,7 @@ func (p *pwaServer) handleNetEaseBinding(w http.ResponseWriter, r *http.Request,
 	}
 }
 
-func (p *pwaServer) handleNetEaseQRCreate(w http.ResponseWriter, r *http.Request, _ *HubUser) {
-	if r.Method != http.MethodPost {
-		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
-		return
-	}
+func (p *pwaServer) serveNetEaseQRCreate(w http.ResponseWriter, r *http.Request) {
 	unikey, qrURL, err := lxgo.CreateWYQRKey(r.Context())
 	if err != nil {
 		writePWAError(w, http.StatusBadGateway, err.Error())
@@ -585,6 +725,14 @@ func (p *pwaServer) handleNetEaseQRCreate(w http.ResponseWriter, r *http.Request
 		"qr_url": qrURL,
 		"qr_img": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
 	})
+}
+
+func (p *pwaServer) handleNetEaseQRCreate(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	p.serveNetEaseQRCreate(w, r)
 }
 
 func (p *pwaServer) handleNetEaseQRCheck(w http.ResponseWriter, r *http.Request, u *HubUser) {

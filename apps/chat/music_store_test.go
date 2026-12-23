@@ -90,4 +90,37 @@ func TestMusicStoreMultiUserAndNetEaseSync(t *testing.T) {
 	if _, err := store.GetNetEaseBinding(dad.ID); err == nil {
 		t.Fatalf("expected binding deleted")
 	}
+
+	// NetEase QR account initialization & subsequent login
+	newUser, newBind, isNew, err := store.CreateOrUpdateNetEaseUser("998877", "新成员", "https://example.com/a.jpg", "MUSIC_U=tok1")
+	if err != nil || !isNew || newUser.Username != "wy_998877" || newUser.DisplayName != "新成员" || newBind.WYCookie != "MUSIC_U=tok1" {
+		t.Fatalf("CreateOrUpdateNetEaseUser first: err=%v isNew=%v u=%+v b=%+v", err, isNew, newUser, newBind)
+	}
+	// Passwordless account must reject password login
+	if _, err := store.Authenticate("wy_998877", ""); err == nil {
+		t.Fatalf("expected passwordless user to reject empty password login")
+	}
+	// Duplicate wy_uid binding to another user must be rejected
+	if _, err := store.UpsertNetEaseBinding(NetEaseBinding{
+		UserID:     dad.ID,
+		WYUID:      "998877",
+		WYNickname: "冲突测试",
+		WYCookie:   "MUSIC_U=tok_conflict",
+	}); err == nil {
+		t.Fatalf("expected duplicate wy_uid binding error")
+	}
+	// Second QR login with same wy_uid refreshes cookie & returns isNew=false
+	againUser, againBind, isNew2, err := store.CreateOrUpdateNetEaseUser("998877", "新成员改名", "", "MUSIC_U=tok2")
+	if err != nil || isNew2 || againUser.ID != newUser.ID || againBind.WYCookie != "MUSIC_U=tok2" {
+		t.Fatalf("CreateOrUpdateNetEaseUser second: err=%v isNew=%v u=%+v b=%+v", err, isNew2, againUser, againBind)
+	}
+	// Self-service profile & voiceprint update
+	updated, err := store.UpdateUserProfile(newUser.ID, "妈妈", "妈妈声纹")
+	if err != nil || updated.DisplayName != "妈妈" || updated.VoiceprintName != "妈妈声纹" {
+		t.Fatalf("UpdateUserProfile: err=%v u=%+v", err, updated)
+	}
+	vpResolved, err := store.ResolveVoiceprintUser("", "妈妈声纹")
+	if err != nil || vpResolved.ID != newUser.ID {
+		t.Fatalf("ResolveVoiceprintUser for NetEase user: err=%v u=%+v", err, vpResolved)
+	}
 }

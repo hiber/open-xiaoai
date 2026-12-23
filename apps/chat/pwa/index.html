@@ -19,8 +19,21 @@
       <img src="/icon.svg" class="login-logo" alt="logo" />
       <h1>小爱家庭音乐</h1>
       <p class="muted">与小爱音箱声纹共享歌单、收藏与历史</p>
-      <form id="login-form">
-        <input id="login-user" type="text" placeholder="用户名（默认 hiber）" autocomplete="username" required />
+      <div class="login-tabs">
+        <button type="button" id="login-tab-wy" class="btn small primary full">网易云扫码登录</button>
+        <button type="button" id="login-tab-pwd" class="btn small full">账号密码登录</button>
+      </div>
+      <div id="login-wy-pane" class="qr-box">
+        <div id="login-invite-wrap" class="hidden" style="margin-bottom:10px;text-align:left">
+          <input id="login-invite-code" type="text" placeholder="首次扫码初始化账户需填家庭邀请码（已绑定可留空）" autocomplete="off" />
+        </div>
+        <img id="login-wy-qr-img" class="qr-img" src="" alt="网易云登录二维码" />
+        <div id="login-wy-qr-status" class="small" style="margin:10px 0">正在生成二维码...</div>
+        <p class="muted small">使用网易云音乐 App 扫一扫；首次扫码将自动初始化家庭账户并绑定网易云</p>
+        <button type="button" id="btn-refresh-login-qr" class="btn small">刷新二维码</button>
+      </div>
+      <form id="login-form" class="hidden">
+        <input id="login-user" type="text" placeholder="用户名" autocomplete="username" required />
         <input id="login-pass" type="password" placeholder="密码" autocomplete="current-password" required />
         <button type="submit" class="btn primary full">登录</button>
       </form>
@@ -32,7 +45,7 @@
     <header class="topbar">
       <div>
         <div class="brand">家庭音乐</div>
-        <div id="user-badge" class="sub"></div>
+        <div id="user-badge" class="sub clickable" title="点击设置昵称与小爱声纹"></div>
       </div>
       <div class="topbar-actions">
         <button id="btn-open-wy-auth" class="btn small">绑定网易云</button>
@@ -198,6 +211,23 @@
         <p class="muted small">打开网易云音乐 App → 扫一扫确认登录（单台手机可长按保存二维码后在网易云相册扫码）</p>
         <button id="btn-refresh-qr" class="btn small">刷新二维码</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 个人资料与小爱声纹设置弹窗 -->
+  <div id="profile-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="section-head">
+        <h3>个人资料与小爱声纹</h3>
+        <button id="btn-close-profile" class="btn small ghost">关闭</button>
+      </div>
+      <form id="profile-form">
+        <label class="muted small">显示名称</label>
+        <input id="profile-display-name" type="text" placeholder="例如：爸爸 / 妈妈" required />
+        <label class="muted small">小爱声纹昵称（可选，用于语音收藏与播放日推）</label>
+        <input id="profile-voiceprint-name" type="text" placeholder="填写与小爱音箱一致的声纹昵称" />
+        <button type="submit" class="btn primary full">保存设置</button>
+      </form>
     </div>
   </div>
 

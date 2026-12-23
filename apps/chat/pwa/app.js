@@ -2,7 +2,10 @@
   const state = {
     user: null,
     wyBinding: null,
+    authConfig: { netease_login: true, allow_netease_signup: true, invite_code_required: false },
     qrTimer: null,
+    loginQrTimer: null,
+    loginMode: 'wy',
     queue: [],
     queueIndex: -1,
     playlists: [],
@@ -56,16 +59,93 @@
     return data;
   }
 
-  function showLogin() {
+  function stopLoginQRPoll() {
+    if (state.loginQrTimer) {
+      clearInterval(state.loginQrTimer);
+      state.loginQrTimer = null;
+    }
+  }
+
+  async function startLoginQR() {
+    stopLoginQRPoll();
+    $('login-error').textContent = '';
+    $('login-wy-qr-status').textContent = '正在生成二维码...';
+    $('login-wy-qr-img').src = '';
+    try {
+      const res = await fetch('/api/v1/auth/netease/qr/create', { method: 'POST', credentials: 'same-origin' });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || '生成二维码失败');
+      $('login-wy-qr-img').src = d.qr_img;
+      $('login-wy-qr-status').textContent = '等待扫码...';
+      const key = d.key;
+      state.loginQrTimer = setInterval(async () => {
+        try {
+          const inv = encodeURIComponent(($('login-invite-code').value || '').trim());
+          const cr = await fetch(`/api/v1/auth/netease/qr/check?key=${encodeURIComponent(key)}&invite_code=${inv}`, { credentials: 'same-origin' });
+          const c = await cr.json().catch(() => ({}));
+          if (!cr.ok) {
+            stopLoginQRPoll();
+            $('login-wy-qr-status').textContent = '❌ ' + (c.error || '登录失败');
+            $('login-error').textContent = c.error || '登录失败';
+            return;
+          }
+          if (c.code === 800) {
+            stopLoginQRPoll();
+            $('login-wy-qr-status').textContent = '二维码已过期，请点击下方刷新';
+          } else if (c.code === 801) {
+            $('login-wy-qr-status').textContent = '等待扫码...';
+          } else if (c.code === 802) {
+            $('login-wy-qr-status').textContent = '已扫码，请在网易云音乐 App 上点击确认...';
+          } else if (c.code === 803 && c.user) {
+            stopLoginQRPoll();
+            state.user = c.user;
+            state.wyBinding = c.binding || null;
+            toast(c.is_new_user ? '🎉 已通过网易云初始化账户，点击顶部昵称可设置小爱声纹' : '🎉 网易云扫码登录成功');
+            showApp();
+          }
+        } catch (err) {
+          $('login-wy-qr-status').textContent = '检查状态失败: ' + err.message;
+        }
+      }, 2000);
+    } catch (e) {
+      $('login-wy-qr-status').textContent = '生成失败: ' + e.message;
+    }
+  }
+
+  function switchLoginMode(mode) {
+    state.loginMode = mode;
+    $('login-error').textContent = '';
+    const isWY = mode === 'wy';
+    $('login-tab-wy').classList.toggle('primary', isWY);
+    $('login-tab-pwd').classList.toggle('primary', !isWY);
+    $('login-wy-pane').classList.toggle('hidden', !isWY);
+    $('login-form').classList.toggle('hidden', isWY);
+    if (isWY) startLoginQR();
+    else stopLoginQRPoll();
+  }
+
+  async function showLogin() {
     $('app-screen').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
+    try {
+      const res = await fetch('/api/v1/auth/config', { credentials: 'same-origin' });
+      if (res.ok) state.authConfig = await res.json();
+    } catch (_) {}
+    $('login-invite-wrap').classList.toggle('hidden', !state.authConfig.invite_code_required);
+    switchLoginMode(state.loginMode || 'wy');
+  }
+
+  function renderUserBadge() {
+    if (!state.user) return;
+    const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : ' · 点此设声纹';
+    $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
   }
 
   function showApp() {
+    stopLoginQRPoll();
     $('login-screen').classList.add('hidden');
     $('app-screen').classList.remove('hidden');
-    const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : '';
-    $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
+    renderUserBadge();
     loadNetEaseBinding();
     loadDiscover(state.discoverCat);
     loadPlaylists();
@@ -766,6 +846,36 @@
       if (btn.dataset.tab === 'speaker') loadSpeakerStatus();
     };
   });
+
+  $('login-tab-wy').onclick = () => switchLoginMode('wy');
+  $('login-tab-pwd').onclick = () => switchLoginMode('pwd');
+  $('btn-refresh-login-qr').onclick = startLoginQR;
+
+  $('user-badge').onclick = () => {
+    if (!state.user) return;
+    $('profile-display-name').value = state.user.display_name || '';
+    $('profile-voiceprint-name').value = state.user.voiceprint_name || '';
+    $('profile-modal').classList.remove('hidden');
+  };
+  $('btn-close-profile').onclick = () => $('profile-modal').classList.add('hidden');
+  $('profile-form').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const d = await api('/api/v1/auth/me', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          display_name: $('profile-display-name').value.trim(),
+          voiceprint_name: $('profile-voiceprint-name').value.trim(),
+        }),
+      });
+      state.user = d.user;
+      renderUserBadge();
+      $('profile-modal').classList.add('hidden');
+      toast('个人资料已保存');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
 
   $('login-form').onsubmit = async (e) => {
     e.preventDefault();
