@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=8" />
+  <link rel="stylesheet" href="/style.css?v=9" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -20,9 +20,13 @@
       <h1>小爱家庭音乐</h1>
       <p class="muted">与小爱音箱声纹共享歌单、收藏与历史</p>
       <form id="login-code-form" style="margin-bottom:10px">
-        <input id="login-code-input" type="password" placeholder="家庭邀请码（首次扫码必填）" autocomplete="off" />
+        <input id="login-code-input" type="password" placeholder="请输入家庭邀请码（或管理员密码）后回车" autocomplete="off" />
+        <label class="check-row" style="margin:6px 0 0">
+          <input id="login-remember" type="checkbox" checked />
+          <span>记住此设备 30 天</span>
+        </label>
       </form>
-      <div id="login-wy-pane" class="qr-box">
+      <div id="login-wy-pane" class="qr-box hidden">
         <img id="login-wy-qr-img" class="qr-img" src="" alt="网易云登录二维码" />
         <div id="login-wy-qr-status" class="small" style="margin:10px 0">正在生成二维码...</div>
         <p class="muted small">使用网易云音乐 App 扫一扫登录</p>
@@ -292,6 +296,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=8"></script>
+  <script src="/app.js?v=9"></script>
 </body>
 </html>

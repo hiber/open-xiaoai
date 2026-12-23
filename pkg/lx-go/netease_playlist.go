@@ -384,21 +384,32 @@ func FetchWYFeaturedPlaylists(ctx context.Context, cat string, limit int) ([]WYD
 
 // SearchWYPlaylists 通过网易云公开云搜索接口按关键词搜索歌单（type=1000）。
 func SearchWYPlaylists(ctx context.Context, keyword string, limit int) ([]WYDiscoverItem, error) {
+	items, _, err := SearchWYPlaylistsPage(ctx, keyword, limit, 0)
+	return items, err
+}
+
+// SearchWYPlaylistsPage 分页搜索网易云歌单，同时返回匹配总数。
+func SearchWYPlaylistsPage(ctx context.Context, keyword string, limit, offset int) ([]WYDiscoverItem, int, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if limit <= 0 || limit > 30 {
 		limit = 12
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	u := fmt.Sprintf(
-		"https://music.163.com/api/cloudsearch/pc?s=%s&type=1000&limit=%d&offset=0",
+		"https://music.163.com/api/cloudsearch/pc?s=%s&type=1000&limit=%d&offset=%d",
 		url.QueryEscape(keyword),
 		limit,
+		offset,
 	)
 	var resp struct {
 		Code   int `json:"code"`
 		Result struct {
+			PlaylistCount int `json:"playlistCount"`
 			Playlists []struct {
 				ID          int64  `json:"id"`
 				Name        string `json:"name"`
@@ -412,10 +423,10 @@ func SearchWYPlaylists(ctx context.Context, keyword string, limit int) ([]WYDisc
 		} `json:"result"`
 	}
 	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
-		return nil, fmt.Errorf("搜索网易云歌单失败: %w", err)
+		return nil, 0, fmt.Errorf("搜索网易云歌单失败: %w", err)
 	}
 	if resp.Code != 200 {
-		return nil, fmt.Errorf("搜索网易云歌单返回异常: %d", resp.Code)
+		return nil, 0, fmt.Errorf("搜索网易云歌单返回异常: %d", resp.Code)
 	}
 	out := make([]WYDiscoverItem, 0, len(resp.Result.Playlists))
 	for _, x := range resp.Result.Playlists {
@@ -431,7 +442,7 @@ func SearchWYPlaylists(ctx context.Context, keyword string, limit int) ([]WYDisc
 			TrackCount: x.TrackCount,
 		})
 	}
-	return out, nil
+	return out, resp.Result.PlaylistCount, nil
 }
 
 func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {

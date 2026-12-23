@@ -146,6 +146,13 @@
       const res = await fetch('/api/v1/auth/config', { credentials: 'same-origin' });
       if (res.ok) state.authConfig = await res.json();
     } catch (_) {}
+    const needGate = state.authConfig.invite_code_required && !state.authConfig.invite_gate_passed;
+    $('login-wy-pane').classList.toggle('hidden', needGate);
+    $('login-code-input').placeholder = needGate ? '请输入家庭邀请码（或管理员密码）后回车' : '管理员密码（回车登录）';
+    if (needGate) {
+      stopLoginQRPoll();
+      return;
+    }
     startLoginQR();
   }
 
@@ -470,23 +477,63 @@
 
       if (d.playlists && d.playlists.length) {
         const hPl = document.createElement('h3');
-        hPl.textContent = `相关歌单 (${d.playlists.length})`;
         box.appendChild(hPl);
         const plScroll = document.createElement('div');
         plScroll.className = 'h-scroll';
-        d.playlists.forEach((item) => {
-          const card = document.createElement('div');
-          card.className = 'chart-card';
-          card.innerHTML = `
-            <div class="cover-wrap">
-              <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
-              ${item.track_count ? `<span class="cover-pill">${item.track_count}首</span>` : ''}
-            </div>
-            <div class="card-title">${esc(item.name)}</div>
-          `;
-          card.onclick = () => openDiscoverPlaylist(item.id);
-          plScroll.appendChild(card);
-        });
+        let shown = 0;
+        const total = d.playlist_total || d.playlists.length;
+        const updateTitle = () => { hPl.textContent = `相关歌单 (${shown}${total > shown ? ' / ' + total : ''})`; };
+        const addCards = (items) => {
+          items.forEach((item) => {
+            const card = document.createElement('div');
+            card.className = 'chart-card';
+            card.innerHTML = `
+              <div class="cover-wrap">
+                <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
+                ${item.track_count ? `<span class="cover-pill">${item.track_count}首</span>` : ''}
+              </div>
+              <div class="card-title">${esc(item.name)}</div>
+            `;
+            card.onclick = () => openDiscoverPlaylist(item.id);
+            if (moreCard && moreCard.parentNode === plScroll) plScroll.insertBefore(card, moreCard);
+            else plScroll.appendChild(card);
+          });
+          shown += items.length;
+          updateTitle();
+        };
+        let moreCard = null;
+        let loadingMore = false;
+        const syncMoreCard = () => {
+          if (total > shown && !moreCard) {
+            moreCard = document.createElement('div');
+            moreCard.className = 'chart-card more-card';
+            moreCard.innerHTML = '<div class="more-inner">更多歌单 ›</div>';
+            moreCard.onclick = async () => {
+              if (loadingMore) return;
+              loadingMore = true;
+              moreCard.firstChild.textContent = '加载中...';
+              try {
+                const r2 = await api(`/api/v1/search/playlists?q=${encodeURIComponent(q)}&offset=${shown}&limit=20`);
+                const items = r2.playlists || [];
+                addCards(items);
+                if (!items.length || shown >= (r2.playlist_total || total)) {
+                  moreCard.remove();
+                } else {
+                  moreCard.firstChild.textContent = '更多歌单 ›';
+                  plScroll.scrollTo({ left: plScroll.scrollWidth, behavior: 'smooth' });
+                }
+              } catch (err) {
+                moreCard.firstChild.textContent = '更多歌单 ›';
+                toast(err.message);
+              } finally {
+                loadingMore = false;
+              }
+            };
+            plScroll.appendChild(moreCard);
+          }
+        };
+        addCards(d.playlists);
+        syncMoreCard();
         box.appendChild(plScroll);
       }
 
@@ -930,6 +977,30 @@
     const val = ($('login-code-input').value || '').trim();
     if (!val) return;
     $('login-error').textContent = '';
+    const needGate = state.authConfig.invite_code_required && !state.authConfig.invite_gate_passed;
+    if (needGate) {
+      try {
+        const vr = await fetch('/api/v1/auth/invite/verify', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: val, remember: $('login-remember').checked }),
+        });
+        if (vr.ok) {
+          state.authConfig.invite_gate_passed = true;
+          $('login-code-input').value = '';
+          $('login-code-input').placeholder = '管理员密码（回车登录）';
+          $('login-wy-pane').classList.remove('hidden');
+          startLoginQR();
+          return;
+        }
+        if (vr.status === 429) {
+          const d429 = await vr.json().catch(() => ({}));
+          $('login-error').textContent = d429.error || '尝试过于频繁';
+          return;
+        }
+      } catch (_) {}
+    }
     try {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
@@ -938,7 +1009,7 @@
         body: JSON.stringify({ username: 'admin', password: val }),
       });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(d.error || '管理员密码错误');
+      if (!res.ok) throw new Error(needGate ? '邀请码或管理员密码错误' : (d.error || '管理员密码错误'));
       stopLoginQRPoll();
       state.user = d.user;
       $('login-code-input').value = '';

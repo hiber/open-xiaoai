@@ -49,6 +49,9 @@ type pwaServer struct {
 
 	qrRateMu    sync.Mutex
 	qrRateTimes []time.Time
+
+	inviteRateMu    sync.Mutex
+	inviteRateTimes []time.Time
 }
 
 func newPWAServer(app *appRuntime, store *MusicStore, secret string) *pwaServer {
@@ -87,6 +90,7 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	// 认证接口
 	mux.HandleFunc("/api/v1/auth/config", p.handleAuthConfig)
 	mux.HandleFunc("/api/v1/auth/login", p.handleLogin)
+	mux.HandleFunc("/api/v1/auth/invite/verify", p.handleInviteVerify)
 	mux.HandleFunc("/api/v1/auth/netease/qr/create", p.handleAuthNetEaseQRCreate)
 	mux.HandleFunc("/api/v1/auth/netease/qr/check", p.handleAuthNetEaseQRCheck)
 	mux.HandleFunc("/api/v1/auth/netease/cookie", p.handleAuthNetEaseCookie)
@@ -104,6 +108,7 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 
 	// 搜索与本地曲库
 	mux.HandleFunc("/api/v1/search", p.withAuth(p.handleSearch))
+	mux.HandleFunc("/api/v1/search/playlists", p.withAuth(p.handleSearchPlaylists))
 	mux.HandleFunc("/api/v1/local", p.withAuth(p.handleLocal))
 
 	// 收藏与历史
@@ -241,7 +246,114 @@ func (p *pwaServer) allowPublicQRCreate() bool {
 	return true
 }
 
+const inviteGateCookieName = "xiaoai_invite_gate"
+const inviteGateTTL = 30 * 24 * time.Hour
+
+func (p *pwaServer) signGate(exp int64) string {
+	payload := fmt.Sprintf("gate.%d", exp)
+	mac := hmac.New(sha256.New, []byte(p.secret))
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload + "." + hex.EncodeToString(mac.Sum(nil))))
+}
+
+// hasInviteGate 未配置邀请码时恒为 true；否则校验设备邀请码闸门 Cookie。
+func (p *pwaServer) hasInviteGate(r *http.Request) bool {
+	if !p.pwaConfig().RequiresInviteCode() {
+		return true
+	}
+	c, err := r.Cookie(inviteGateCookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(string(raw), ".")
+	if len(parts) != 3 || parts[0] != "gate" {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(p.secret))
+	mac.Write([]byte(parts[0] + "." + parts[1]))
+	return hmac.Equal([]byte(parts[2]), []byte(hex.EncodeToString(mac.Sum(nil))))
+}
+
+func (p *pwaServer) requireInviteGate(w http.ResponseWriter, r *http.Request) bool {
+	if p.hasInviteGate(r) {
+		return true
+	}
+	writePWAError(w, http.StatusForbidden, "请先输入家庭邀请码")
+	return false
+}
+
+func (p *pwaServer) allowInviteAttempt() bool {
+	p.inviteRateMu.Lock()
+	defer p.inviteRateMu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	kept := p.inviteRateTimes[:0]
+	for _, ts := range p.inviteRateTimes {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= 10 {
+		p.inviteRateTimes = kept
+		return false
+	}
+	p.inviteRateTimes = append(kept, now)
+	return true
+}
+
+func (p *pwaServer) handleInviteVerify(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	if !p.allowInviteAttempt() {
+		writePWAError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
+		return
+	}
+	var req struct {
+		Code     string `json:"code"`
+		Remember *bool  `json:"remember"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cfg := p.pwaConfig()
+	if cfg.RequiresInviteCode() && !cfg.CheckInviteCode(req.Code) {
+		writePWAError(w, http.StatusForbidden, "邀请码错误")
+		return
+	}
+	remember := req.Remember == nil || *req.Remember
+	ttl := inviteGateTTL
+	if !remember {
+		ttl = 6 * time.Hour
+	}
+	exp := time.Now().Add(ttl).Unix()
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     inviteGateCookieName,
+		Value:    p.signGate(exp),
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Unix(exp, 0),
+		MaxAge:   int(ttl.Seconds()),
+	})
+	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (p *pwaServer) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
@@ -251,6 +363,7 @@ func (p *pwaServer) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 		"netease_login":        true,
 		"allow_netease_signup": cfg.IsNetEaseSignupAllowed(),
 		"invite_code_required": cfg.RequiresInviteCode(),
+		"invite_gate_passed":   p.hasInviteGate(r),
 	})
 }
 
@@ -281,6 +394,9 @@ func (p *pwaServer) handleAuthNetEaseQRCreate(w http.ResponseWriter, r *http.Req
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
 		return
 	}
+	if !p.requireInviteGate(w, r) {
+		return
+	}
 	if !p.allowPublicQRCreate() {
 		writePWAError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
 		return
@@ -294,8 +410,12 @@ func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Requ
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
+	if !p.requireInviteGate(w, r) {
+		return
+	}
 	key := strings.TrimSpace(r.URL.Query().Get("key"))
-	inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
+	// 闸门已通过，视为邀请码正确
+	inviteCode := strings.TrimSpace(p.pwaConfig().InviteCode)
 	res, err := lxgo.CheckWYQRStatus(r.Context(), key)
 	if err != nil {
 		log.Printf("⚠️ [pwa/wy-qr] check error: %v", err)
@@ -375,6 +495,10 @@ func (p *pwaServer) handleAuthNetEaseCookie(w http.ResponseWriter, r *http.Reque
 		writePWAError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	if !p.requireInviteGate(w, r) {
+		return
+	}
+	req.InviteCode = strings.TrimSpace(p.pwaConfig().InviteCode)
 	cookie := lxgo.NormalizeWYCookie(req.Cookie)
 	if cookie == "" {
 		writePWAError(w, http.StatusBadRequest, "请输入网易云 MUSIC_U Cookie")
@@ -849,6 +973,7 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 		writePWAError(w, http.StatusServiceUnavailable, "音乐模块未启用")
 		return
 	}
+	var playlistTotal int
 	local := bridgeToHubTracks(mod.ListLocalTracks(q, 20))
 	var (
 		online    []HubTrack
@@ -865,8 +990,9 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 	}()
 	go func() {
 		defer wg.Done()
-		if pls, err := lxgo.SearchWYPlaylists(r.Context(), q, 10); err == nil {
+		if pls, total, err := lxgo.SearchWYPlaylistsPage(r.Context(), q, 10, 0); err == nil {
 			playlists = pls
+			playlistTotal = total
 		}
 	}()
 	wg.Wait()
@@ -878,11 +1004,34 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 		"local":     local,
 		"online":    online,
 		"playlists": playlists,
+		"playlist_total": playlistTotal,
 	}
 	if onlineErr != nil {
 		resp["online_error"] = onlineErr.Error()
 	}
 	writePWAJSON(w, http.StatusOK, resp)
+}
+
+func (p *pwaServer) handleSearchPlaylists(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 30 {
+		limit = 20
+	}
+	pls, total, err := lxgo.SearchWYPlaylistsPage(r.Context(), q, limit, offset)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if pls == nil {
+		pls = []lxgo.WYDiscoverItem{}
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"playlists": pls, "playlist_total": total})
 }
 
 func (p *pwaServer) handleLocal(w http.ResponseWriter, r *http.Request, _ *HubUser) {
