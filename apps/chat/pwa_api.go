@@ -87,6 +87,7 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/login", p.handleLogin)
 	mux.HandleFunc("/api/v1/auth/netease/qr/create", p.handleAuthNetEaseQRCreate)
 	mux.HandleFunc("/api/v1/auth/netease/qr/check", p.handleAuthNetEaseQRCheck)
+	mux.HandleFunc("/api/v1/auth/netease/cookie", p.handleAuthNetEaseCookie)
 	mux.HandleFunc("/api/v1/auth/logout", p.handleLogout)
 	mux.HandleFunc("/api/v1/auth/me", p.withAuth(p.handleMe))
 
@@ -337,6 +338,60 @@ func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Requ
 	writePWAJSON(w, http.StatusOK, map[string]any{
 		"code":        803,
 		"message":     msg,
+		"user":        u,
+		"binding":     b,
+		"is_new_user": isNew,
+	})
+}
+
+func (p *pwaServer) handleAuthNetEaseCookie(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		Cookie     string `json:"cookie"`
+		InviteCode string `json:"invite_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cookie := lxgo.NormalizeWYCookie(req.Cookie)
+	if cookie == "" {
+		writePWAError(w, http.StatusBadRequest, "请输入网易云 MUSIC_U Cookie")
+		return
+	}
+	info, err := lxgo.FetchWYAccountInfo(r.Context(), cookie)
+	if err != nil {
+		writePWAError(w, http.StatusUnauthorized, "Cookie 无效或已过期: "+err.Error())
+		return
+	}
+	cfg := p.pwaConfig()
+	if !cfg.IsNetEaseUIDAllowed(info.UID) {
+		writePWAError(w, http.StatusForbidden, "该网易云账号不在家庭白名单中")
+		return
+	}
+	existingUser, _, lookupErr := p.store.GetUserByNetEaseUID(info.UID)
+	if lookupErr != nil || existingUser == nil {
+		if !cfg.IsNetEaseSignupAllowed() {
+			writePWAError(w, http.StatusForbidden, "当前未开放新用户注册，请联系管理员")
+			return
+		}
+		if !cfg.CheckInviteCode(req.InviteCode) {
+			writePWAError(w, http.StatusForbidden, "首次初始化账户需要正确的家庭邀请码")
+			return
+		}
+	}
+	u, b, isNew, err := p.store.CreateOrUpdateNetEaseUser(info.UID, info.Nickname, info.AvatarURL, cookie)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, "初始化账户失败: "+err.Error())
+		return
+	}
+	log.Printf("✅ [pwa/wy-cookie] login ok user=%s (id=%d) wy_uid=%s is_new=%v", u.Username, u.ID, info.UID, isNew)
+	p.setSessionCookie(w, r, u.ID)
+	writePWAJSON(w, http.StatusOK, map[string]any{
 		"user":        u,
 		"binding":     b,
 		"is_new_user": isNew,

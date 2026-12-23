@@ -133,10 +133,15 @@
     state.loginMode = mode;
     $('login-error').textContent = '';
     const isWY = mode === 'wy';
+    const isCookie = mode === 'cookie';
+    const isPwd = mode === 'pwd';
     $('login-tab-wy').classList.toggle('primary', isWY);
-    $('login-tab-pwd').classList.toggle('primary', !isWY);
+    $('login-tab-cookie').classList.toggle('primary', isCookie);
+    $('login-tab-pwd').classList.toggle('primary', isPwd);
     $('login-wy-pane').classList.toggle('hidden', !isWY);
-    $('login-form').classList.toggle('hidden', isWY);
+    $('login-cookie-form').classList.toggle('hidden', !isCookie);
+    $('login-form').classList.toggle('hidden', !isPwd);
+    $('login-invite-wrap').classList.toggle('hidden', !state.authConfig.invite_code_required || isPwd);
     if (isWY) startLoginQR();
     else stopLoginQRPoll();
   }
@@ -865,8 +870,33 @@
   });
 
   $('login-tab-wy').onclick = () => switchLoginMode('wy');
+  $('login-tab-cookie').onclick = () => switchLoginMode('cookie');
   $('login-tab-pwd').onclick = () => switchLoginMode('pwd');
   $('btn-refresh-login-qr').onclick = startLoginQR;
+
+  $('login-cookie-form').onsubmit = async (e) => {
+    e.preventDefault();
+    $('login-error').textContent = '';
+    try {
+      const res = await fetch('/api/v1/auth/netease/cookie', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cookie: $('login-wy-cookie').value.trim(),
+          invite_code: ($('login-invite-code').value || '').trim(),
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || 'Cookie 登录失败');
+      state.user = d.user;
+      state.wyBinding = d.binding || null;
+      toast(d.is_new_user ? '🎉 已通过网易云 Cookie 初始化账户' : '🎉 网易云 Cookie 登录成功');
+      showApp();
+    } catch (err) {
+      $('login-error').textContent = err.message;
+    }
+  };
 
   $('user-badge').onclick = () => {
     if (!state.user) return;
