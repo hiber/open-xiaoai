@@ -26,6 +26,11 @@ func main() {
 	app := newAppRuntime(resolvedConfigPath, cfg, speaker, engine)
 
 	ctx := context.Background()
+	if err := app.InitPWA(); err != nil {
+		log.Fatalf("❌ PWA 音乐中心初始化失败: %v", err)
+	}
+	defer app.ClosePWA()
+
 	if err := app.StartInitialMusic(ctx); err != nil {
 		log.Fatalf("❌ 音乐模块启动失败: %v", err)
 	}
@@ -41,6 +46,9 @@ func main() {
 	}
 	if cfg.RequestLog.IsEnabled() {
 		log.Printf("   请求日志: %s", cfg.RequestLog.LogFile())
+	}
+	if cfg.PWA.IsEnabled() {
+		log.Printf("   音乐 PWA: http://%s:%d/app/", cfg.Server.Host, cfg.Server.Port)
 	}
 	log.Printf("   管理页: http://%s:%d/admin", cfg.Server.Host, cfg.Server.Port)
 

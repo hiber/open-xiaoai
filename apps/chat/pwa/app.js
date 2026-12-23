@@ -1,0 +1,483 @@
+(() => {
+  const state = {
+    user: null,
+    queue: [],
+    queueIndex: -1,
+    playlists: [],
+    currentPlaylist: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const audio = $('audio-el');
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/app/sw.js').catch(() => {});
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      showLogin();
+      throw new Error(data.error || '请先登录');
+    }
+    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  function showLogin() {
+    $('app-screen').classList.add('hidden');
+    $('login-screen').classList.remove('hidden');
+  }
+
+  function showApp() {
+    $('login-screen').classList.add('hidden');
+    $('app-screen').classList.remove('hidden');
+    const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : '';
+    $('user-badge').textContent = `${state.user.display_name} (${state.user.username})${vp}`;
+    loadPlaylists();
+    loadLocalInitial();
+  }
+
+  function esc(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function streamURL(track) {
+    const q = new URLSearchParams();
+    if (track.track_key) q.set('track_key', track.track_key);
+    if (track.source) q.set('source', track.source);
+    if (track.source_id) q.set('source_id', track.source_id);
+    if (track.name) q.set('name', track.name);
+    if (track.singer) q.set('singer', track.singer);
+    if (track.local_path) q.set('local_path', track.local_path);
+    return `/api/v1/stream?${q.toString()}`;
+  }
+
+  function playLocalQueue(tracks, index) {
+    if (!tracks || !tracks.length) return;
+    state.queue = tracks;
+    state.queueIndex = Math.max(0, Math.min(index, tracks.length - 1));
+    const t = state.queue[state.queueIndex];
+    $('mini-player').classList.remove('hidden');
+    $('mini-title').textContent = t.name;
+    $('mini-sub').textContent = `${t.singer || '未知歌手'} · ${t.source === 'local' ? '本地' : '302直连'}`;
+    audio.src = streamURL(t);
+    audio.play().catch((e) => toast('播放启动失败: ' + e.message));
+    $('mini-toggle').textContent = '⏸';
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.name,
+        artist: t.singer || '',
+        album: t.album || '小爱家庭音乐',
+      });
+      navigator.mediaSession.setActionHandler('previoustrack', () => playLocalQueue(state.queue, (state.queueIndex - 1 + state.queue.length) % state.queue.length));
+      navigator.mediaSession.setActionHandler('nexttrack', () => playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length));
+    }
+  }
+
+  audio.addEventListener('ended', () => {
+    if (state.queue.length > 1) {
+      playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length);
+    }
+  });
+  audio.addEventListener('pause', () => { $('mini-toggle').textContent = '▶️'; });
+  audio.addEventListener('play', () => { $('mini-toggle').textContent = '⏸'; });
+
+  $('mini-toggle').onclick = () => {
+    if (audio.paused) audio.play().catch(() => {});
+    else audio.pause();
+  };
+  $('mini-prev').onclick = () => {
+    if (state.queue.length) playLocalQueue(state.queue, (state.queueIndex - 1 + state.queue.length) % state.queue.length);
+  };
+  $('mini-next').onclick = () => {
+    if (state.queue.length) playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length);
+  };
+  $('mini-cast').onclick = () => {
+    if (state.queue.length) castToSpeaker(state.queue, state.queueIndex, '');
+  };
+
+  async function castToSpeaker(tracks, startIndex, announce) {
+    try {
+      await api('/api/v1/speaker/play', {
+        method: 'POST',
+        body: JSON.stringify({ tracks, start_index: startIndex, announce }),
+      });
+      toast('已推送到小爱音箱播放');
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function addFavorite(track) {
+    try {
+      await api('/api/v1/favorites', { method: 'POST', body: JSON.stringify(track) });
+      toast(`已收藏：${track.name}`);
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function renderTracks(container, tracks, opts = {}) {
+    container.innerHTML = '';
+    if (!tracks || !tracks.length) {
+      container.innerHTML = '<div class="card muted small">暂无歌曲</div>';
+      return;
+    }
+    tracks.forEach((t, idx) => {
+      const row = document.createElement('div');
+      row.className = 'track-row';
+      row.innerHTML = `
+        <div class="track-meta">
+          <div class="track-name">${esc(t.name)}</div>
+          <div class="track-sub">${esc(t.singer || '未知歌手')} ${t.album ? '· ' + esc(t.album) : ''} <span class="badge">${esc(t.source || 'lx')}</span></div>
+        </div>
+        <div class="track-actions">
+          <button class="icon-btn primary" data-act="play" title="手机播放">▶️</button>
+          <button class="icon-btn" data-act="cast" title="推到小爱">🔊</button>
+          ${opts.removeFav ? '<button class="icon-btn" data-act="unfav" title="取消收藏">💔</button>' : '<button class="icon-btn" data-act="fav" title="收藏">❤️</button>'}
+        </div>
+      `;
+      row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
+      row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
+      const favBtn = row.querySelector('[data-act="fav"]');
+      if (favBtn) favBtn.onclick = () => addFavorite(t);
+      const unfavBtn = row.querySelector('[data-act="unfav"]');
+      if (unfavBtn) unfavBtn.onclick = async () => {
+        await api(`/api/v1/favorites?track_key=${encodeURIComponent(t.track_key)}`, { method: 'DELETE' });
+        toast('已取消收藏');
+        openFavorites();
+      };
+      container.appendChild(row);
+    });
+  }
+
+  // --- Search ---
+  async function loadLocalInitial() {
+    try {
+      const d = await api('/api/v1/local');
+      if (d.tracks && d.tracks.length) {
+        const box = $('search-results');
+        box.innerHTML = '<div class="muted small" style="margin-bottom:8px">OneCloud 本地曲库</div><div id="local-box"></div>';
+        renderTracks($('local-box'), d.tracks);
+      }
+    } catch {}
+  }
+
+  $('search-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const q = $('search-input').value.trim();
+    if (!q) return loadLocalInitial();
+    const box = $('search-results');
+    box.innerHTML = '<div class="card muted small">搜索中...</div>';
+    try {
+      const d = await api(`/api/v1/search?q=${encodeURIComponent(q)}`);
+      box.innerHTML = '';
+      if (d.local && d.local.length) {
+        const h = document.createElement('div');
+        h.className = 'muted small'; h.style.margin = '4px 0 8px'; h.textContent = `本地曲库 (${d.local.length})`;
+        const c = document.createElement('div');
+        box.append(h, c);
+        renderTracks(c, d.local);
+      }
+      const h2 = document.createElement('div');
+      h2.className = 'muted small'; h2.style.margin = '10px 0 8px';
+      h2.textContent = `在线结果 (${(d.online || []).length})`;
+      const c2 = document.createElement('div');
+      box.append(h2, c2);
+      renderTracks(c2, d.online || []);
+    } catch (err) {
+      box.innerHTML = `<div class="card error-text">${esc(err.message)}</div>`;
+    }
+  };
+
+  // --- Playlists & Favorites ---
+  async function loadPlaylists() {
+    $('playlist-detail').classList.add('hidden');
+    $('playlists-list').classList.remove('hidden');
+    try {
+      const [favRes, plRes] = await Promise.all([api('/api/v1/favorites'), api('/api/v1/playlists')]);
+      state.playlists = plRes.playlists || [];
+      const box = $('playlists-list');
+      box.innerHTML = '';
+
+      const favCard = document.createElement('div');
+      favCard.className = 'pl-card';
+      favCard.innerHTML = `<div><strong>❤️ 我的收藏</strong><div class="muted small">${(favRes.tracks || []).length} 首 · 与小爱声纹同步</div></div><span>›</span>`;
+      favCard.onclick = () => openFavorites();
+      box.appendChild(favCard);
+
+      state.playlists.forEach((p) => {
+        const card = document.createElement('div');
+        card.className = 'pl-card';
+        const tag = p.source_type === 'wy' ? '<span class="badge">网易云</span>' : '';
+        card.innerHTML = `<div><strong>${esc(p.name)}</strong>${tag}<div class="muted small">${p.track_count} 首 · 说“播放歌单${esc(p.name)}”</div></div><span>›</span>`;
+        card.onclick = () => openPlaylistDetail(p.id);
+        box.appendChild(card);
+      });
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function openFavorites() {
+    $('playlists-list').classList.add('hidden');
+    const detail = $('playlist-detail');
+    detail.classList.remove('hidden');
+    detail.innerHTML = '<div class="card muted small">加载收藏...</div>';
+    try {
+      const d = await api('/api/v1/favorites');
+      const tracks = d.tracks || [];
+      detail.innerHTML = `
+        <div class="section-head">
+          <button class="btn small" id="btn-back-pl">← 返回</button>
+          <h3>❤️ 我的收藏 (${tracks.length})</h3>
+          <button class="btn small primary" id="btn-cast-all">🔊 推小爱</button>
+        </div>
+        <div id="pl-tracks-box"></div>
+      `;
+      $('btn-back-pl').onclick = loadPlaylists;
+      $('btn-cast-all').onclick = () => castToSpeaker(tracks, 0, `好的，播放我的收藏，共${tracks.length}首歌`);
+      renderTracks($('pl-tracks-box'), tracks, { removeFav: true });
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function openPlaylistDetail(id) {
+    $('playlists-list').classList.add('hidden');
+    const detail = $('playlist-detail');
+    detail.classList.remove('hidden');
+    detail.innerHTML = '<div class="card muted small">加载歌单...</div>';
+    try {
+      const d = await api(`/api/v1/playlists/${id}`);
+      const pl = d.playlist;
+      const tracks = d.tracks || [];
+      detail.innerHTML = `
+        <div class="section-head">
+          <button class="btn small" id="btn-back-pl">← 返回</button>
+          <h3>${esc(pl.name)} (${tracks.length})</h3>
+          <div style="display:flex;gap:6px">
+            ${pl.source_type === 'wy' ? '<button class="btn small" id="btn-sync-pl">🔄 同步</button>' : ''}
+            <button class="btn small primary" id="btn-cast-all">🔊 推小爱</button>
+            <button class="btn small danger" id="btn-del-pl">删</button>
+          </div>
+        </div>
+        <div id="pl-tracks-box"></div>
+      `;
+      $('btn-back-pl').onclick = loadPlaylists;
+      $('btn-cast-all').onclick = () => castToSpeaker(tracks, 0, `好的，播放歌单${pl.name}`);
+      $('btn-del-pl').onclick = async () => {
+        if (!confirm(`确定删除歌单「${pl.name}」？`)) return;
+        await api(`/api/v1/playlists/${id}`, { method: 'DELETE' });
+        toast('已删除');
+        loadPlaylists();
+      };
+      const syncBtn = $('btn-sync-pl');
+      if (syncBtn) syncBtn.onclick = async () => {
+        toast('正在从网易云同步...');
+        try {
+          await api(`/api/v1/playlists/${id}/sync`, { method: 'POST', body: '{}' });
+          toast('同步完成');
+          openPlaylistDetail(id);
+        } catch (e) { toast(e.message); }
+      };
+      renderTracks($('pl-tracks-box'), tracks);
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  $('btn-new-playlist').onclick = async () => {
+    const name = prompt('输入新歌单名称：');
+    if (!name || !name.trim()) return;
+    try {
+      await api('/api/v1/playlists', { method: 'POST', body: JSON.stringify({ name: name.trim(), visibility: 'family' }) });
+      toast('创建成功');
+      loadPlaylists();
+    } catch (e) { toast(e.message); }
+  };
+
+  // --- History ---
+  async function loadHistory() {
+    const box = $('history-list');
+    box.innerHTML = '<div class="card muted small">加载中...</div>';
+    try {
+      const d = await api('/api/v1/history');
+      const items = d.items || [];
+      box.innerHTML = '';
+      if (!items.length) {
+        box.innerHTML = '<div class="card muted small">暂无播放记录</div>';
+        return;
+      }
+      const tracks = items.map((i) => i.track);
+      items.forEach((it, idx) => {
+        const t = it.track;
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        const dev = it.device === 'xiaoai' ? '🔊 小爱' : '📱 手机';
+        row.innerHTML = `
+          <div class="track-meta">
+            <div class="track-name">${esc(t.name)}</div>
+            <div class="track-sub">${esc(t.singer || '')} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
+          </div>
+          <div class="track-actions">
+            <button class="icon-btn primary" data-act="play">▶️</button>
+            <button class="icon-btn" data-act="cast">🔊</button>
+          </div>
+        `;
+        row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
+        box.appendChild(row);
+      });
+    } catch (e) { toast(e.message); }
+  }
+  $('btn-refresh-history').onclick = loadHistory;
+
+  // --- Speaker Remote ---
+  async function loadSpeakerStatus() {
+    try {
+      const s = await api('/api/v1/speaker/status');
+      const map = { idle: '空闲', playing: '正在播放', paused: '已暂停' };
+      const cur = s.current ? `${s.current.name} - ${s.current.singer || ''}` : '无正在播放的歌曲';
+      $('speaker-now').textContent = `[${map[s.state] || s.state}] ${cur}`;
+    } catch (e) {
+      $('speaker-now').textContent = e.message;
+    }
+  }
+  document.querySelectorAll('[data-ctl]').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api('/api/v1/speaker/control', { method: 'POST', body: JSON.stringify({ action: btn.dataset.ctl }) });
+        toast('指令已发送');
+        setTimeout(loadSpeakerStatus, 500);
+      } catch (e) { toast(e.message); }
+    };
+  });
+
+  // --- NetEase Import Modal ---
+  $('btn-open-import').onclick = () => $('import-modal').classList.remove('hidden');
+  $('btn-close-import').onclick = () => $('import-modal').classList.add('hidden');
+  $('imp-mode-uid').onclick = () => {
+    $('imp-uid-pane').classList.remove('hidden');
+    $('imp-pl-pane').classList.add('hidden');
+    $('imp-mode-uid').classList.add('primary');
+    $('imp-mode-pl').classList.remove('primary');
+  };
+  $('imp-mode-pl').onclick = () => {
+    $('imp-pl-pane').classList.remove('hidden');
+    $('imp-uid-pane').classList.add('hidden');
+    $('imp-mode-pl').classList.add('primary');
+    $('imp-mode-uid').classList.remove('primary');
+  };
+
+  $('btn-fetch-wy-user').onclick = async () => {
+    const uid = $('wy-uid-input').value.trim();
+    const cookie = $('wy-cookie-uid').value.trim();
+    if (!uid) return toast('请输入网易云 UID 或主页链接');
+    $('import-status').textContent = '正在拉取网易云用户歌单...';
+    try {
+      const d = await api('/api/v1/import/netease/user', { method: 'POST', body: JSON.stringify({ uid, cookie }) });
+      const pls = d.playlists || [];
+      $('import-status').textContent = `找到 ${pls.length} 个歌单，点击右侧按钮导入：`;
+      const box = $('wy-user-playlists');
+      box.innerHTML = '';
+      pls.forEach((p) => {
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        const tag = p.is_liked ? '喜欢' : (p.is_created ? '自建' : '收藏');
+        row.innerHTML = `
+          <div class="track-meta">
+            <div class="track-name">${esc(p.name)} <span class="badge">${tag}</span></div>
+            <div class="track-sub">${p.track_count} 首 · ID:${p.id}</div>
+          </div>
+          <div class="track-actions">
+            <button class="btn small primary" data-imp="playlist">导歌单</button>
+            ${p.is_liked ? '<button class="btn small" data-imp="favorites">导收藏</button>' : ''}
+          </div>
+        `;
+        row.querySelector('[data-imp="playlist"]').onclick = () => importWYPlaylist(p.id, cookie, 'playlist');
+        const favBtn = row.querySelector('[data-imp="favorites"]');
+        if (favBtn) favBtn.onclick = () => importWYPlaylist(p.id, cookie, 'favorites');
+        box.appendChild(row);
+      });
+    } catch (e) {
+      $('import-status').textContent = '拉取失败: ' + e.message;
+    }
+  };
+
+  async function importWYPlaylist(playlistId, cookie, target) {
+    $('import-status').textContent = '正在导入曲目（歌单较大时需几秒）...';
+    try {
+      const d = await api('/api/v1/import/netease/playlist', {
+        method: 'POST',
+        body: JSON.stringify({ playlist_id: playlistId, cookie, target }),
+      });
+      if (d.mode === 'favorites') {
+        $('import-status').textContent = `✅ 已合并 ${d.track_count} 首到我的收藏`;
+      } else {
+        $('import-status').textContent = `✅ 已导入歌单「${d.playlist.name}」(${d.playlist.track_count} 首)`;
+      }
+      toast('导入成功');
+      loadPlaylists();
+    } catch (e) {
+      $('import-status').textContent = '导入失败: ' + e.message;
+    }
+  }
+
+  $('btn-import-pl-as-list').onclick = () => importWYPlaylist($('wy-pl-input').value.trim(), $('wy-cookie-pl').value.trim(), 'playlist');
+  $('btn-import-pl-as-fav').onclick = () => importWYPlaylist($('wy-pl-input').value.trim(), $('wy-cookie-pl').value.trim(), 'favorites');
+
+  // --- Tabs & Auth ---
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
+      $(`tab-${btn.dataset.tab}`).classList.remove('hidden');
+      if (btn.dataset.tab === 'playlists') loadPlaylists();
+      if (btn.dataset.tab === 'history') loadHistory();
+      if (btn.dataset.tab === 'speaker') loadSpeakerStatus();
+    };
+  });
+
+  $('login-form').onsubmit = async (e) => {
+    e.preventDefault();
+    $('login-error').textContent = '';
+    try {
+      const d = await api('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: $('login-user').value.trim(), password: $('login-pass').value }),
+      });
+      state.user = d.user;
+      showApp();
+    } catch (err) {
+      $('login-error').textContent = err.message;
+    }
+  };
+
+  $('btn-logout').onclick = async () => {
+    await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    state.user = null;
+    showLogin();
+  };
+
+  // Boot
+  api('/api/v1/auth/me')
+    .then((d) => { state.user = d.user; showApp(); })
+    .catch(() => showLogin());
+})();

@@ -182,6 +182,25 @@ func (m *Module) handleFavorite(add bool) bool {
 	var err error
 	if add {
 		changed, err = m.favorites.Add(entry)
+		if m.hubHooks != nil && m.hubHooks.AddFavorite != nil {
+			tr := BridgeTrack{
+				TrackKey:   cur.Path,
+				Source:     "local",
+				Name:       entry.Title,
+				Singer:     entry.Singer,
+				DurationMs: cur.DurationMs,
+				LocalPath:  entry.Path,
+			}
+			if entry.Online || cur.IsOnline() {
+				tr.Source = "wy"
+				tr.LocalPath = ""
+				if parts := strings.SplitN(cur.Path, ":", 3); len(parts) == 3 && parts[0] == "lx" {
+					tr.Source = parts[1]
+					tr.SourceID = parts[2]
+				}
+			}
+			_ = m.hubHooks.AddFavorite(tr)
+		}
 	} else {
 		changed, err = m.favorites.Remove(entry)
 	}
@@ -202,8 +221,14 @@ func (m *Module) handleFavorite(add bool) bool {
 	return true
 }
 
-// handlePlayFavorites 播放收藏列表：本地文件直接入队，在线歌曲延迟取直链。
+// handlePlayFavorites 播放收藏列表：优先读取多用户 SQLite 收藏，回退到本地 favorites.json。
 func (m *Module) handlePlayFavorites() bool {
+	if m.hubHooks != nil && m.hubHooks.ListFavorites != nil {
+		if favs, err := m.hubHooks.ListFavorites(); err == nil && len(favs) > 0 {
+			_ = m.PlayTracksOnSpeaker(favs, 0, fmt.Sprintf("好的，播放我的收藏，共%d首歌", len(favs)))
+			return true
+		}
+	}
 	if m.favorites == nil {
 		m.player.Speak("收藏功能不可用")
 		return true

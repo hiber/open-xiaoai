@@ -49,6 +49,9 @@ func startServer(ctx context.Context, app *appRuntime) error {
 	mux.HandleFunc("/admin/", withAppAuth(app, admin.handlePage))
 	mux.HandleFunc("/admin/api/config", withAppAuth(app, admin.handleConfig))
 	mux.HandleFunc("/admin/api/tts", withAppAuth(app, admin.handleTTS))
+	if pwa := app.PWAServer(); pwa != nil {
+		pwa.registerRoutes(mux)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAppRequest(app, w, r) {
 			return

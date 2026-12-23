@@ -82,12 +82,13 @@ type rawInstructionLog struct {
 
 // RequestLogger 将所有最终识别的用户请求与声纹事件写入 JSONL 文件。
 type RequestLogger struct {
-	mu           sync.Mutex
-	enabled      bool
-	filePath     string
-	voiceprints  map[string]voiceprintInfo
-	loggedDialog map[string]struct{}
-	dialogOrder  []string
+	mu             sync.Mutex
+	enabled        bool
+	filePath       string
+	voiceprints    map[string]voiceprintInfo
+	loggedDialog   map[string]struct{}
+	dialogOrder    []string
+	lastVoiceprint voiceprintInfo
 }
 
 func NewRequestLogger(cfg RequestLogConfig) *RequestLogger {
@@ -116,6 +117,12 @@ func (l *RequestLogger) Enabled() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.enabled
+}
+
+func (l *RequestLogger) LatestVoiceprint() (id, nickName string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastVoiceprint.ID, l.lastVoiceprint.NickName
 }
 
 // RecordEvent 解析 instruction 事件并记录最终用户请求及声纹结果。
@@ -157,6 +164,7 @@ func (l *RequestLogger) RecordEvent(event connect.Event, musicHandled bool, cfg 
 		l.mu.Lock()
 		l.trackDialogLocked(dialogID)
 		l.voiceprints[dialogID] = vp
+		l.lastVoiceprint = vp
 		_, alreadyLogged := l.loggedDialog[dialogID]
 		l.mu.Unlock()
 

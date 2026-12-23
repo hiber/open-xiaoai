@@ -1,0 +1,666 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	lxgo "github.com/cxjava/open-xiaoai/pkg/lx-go"
+	"github.com/cxjava/open-xiaoai/pkg/music"
+)
+
+//go:embed pwa/*
+var pwaFS embed.FS
+
+const (
+	pwaSessionCookieName = "xiaoai_hub_session"
+	pwaSessionTTL        = 30 * 24 * time.Hour
+)
+
+type pwaServer struct {
+	app    *appRuntime
+	store  *MusicStore
+	secret string
+}
+
+func newPWAServer(app *appRuntime, store *MusicStore, secret string) *pwaServer {
+	return &pwaServer{
+		app:    app,
+		store:  store,
+		secret: secret,
+	}
+}
+
+func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
+	// 静态 PWA 页面挂载在 /app/
+	sub, err := fs.Sub(pwaFS, "pwa")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(sub))
+		mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/app/", http.StatusMovedPermanently)
+		})
+		mux.Handle("/app/", http.StripPrefix("/app/", fileServer))
+	}
+
+	// 认证接口
+	mux.HandleFunc("/api/v1/auth/login", p.handleLogin)
+	mux.HandleFunc("/api/v1/auth/logout", p.handleLogout)
+	mux.HandleFunc("/api/v1/auth/me", p.withAuth(p.handleMe))
+
+	// 搜索与本地曲库
+	mux.HandleFunc("/api/v1/search", p.withAuth(p.handleSearch))
+	mux.HandleFunc("/api/v1/local", p.withAuth(p.handleLocal))
+
+	// 收藏与历史
+	mux.HandleFunc("/api/v1/favorites", p.withAuth(p.handleFavorites))
+	mux.HandleFunc("/api/v1/history", p.withAuth(p.handleHistory))
+
+	// 歌单 CRUD 与同步
+	mux.HandleFunc("/api/v1/playlists", p.withAuth(p.handlePlaylists))
+	mux.HandleFunc("/api/v1/playlists/", p.withAuth(p.handlePlaylistSub))
+
+	// 网易云歌单/用户导入
+	mux.HandleFunc("/api/v1/import/netease/user", p.withAuth(p.handleImportWYUser))
+	mux.HandleFunc("/api/v1/import/netease/playlist", p.withAuth(p.handleImportWYPlaylist))
+
+	// 302 直连音频流（在线歌曲直跳 musicUrl，本地文件支持 Range）
+	mux.HandleFunc("/api/v1/stream", p.withAuth(p.handleStream))
+
+	// 小爱音箱遥控与投送
+	mux.HandleFunc("/api/v1/speaker/status", p.withAuth(p.handleSpeakerStatus))
+	mux.HandleFunc("/api/v1/speaker/play", p.withAuth(p.handleSpeakerPlay))
+	mux.HandleFunc("/api/v1/speaker/control", p.withAuth(p.handleSpeakerControl))
+}
+
+// --- Session Cookie ---
+
+func (p *pwaServer) signToken(userID int64, exp int64) string {
+	payload := fmt.Sprintf("%d.%d", userID, exp)
+	mac := hmac.New(sha256.New, []byte(p.secret))
+	mac.Write([]byte(payload))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload + "." + sig))
+}
+
+func (p *pwaServer) verifyToken(token string) (int64, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return 0, false
+	}
+	parts := strings.Split(string(raw), ".")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	uid, err1 := strconv.ParseInt(parts[0], 10, 64)
+	exp, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil || time.Now().Unix() > exp {
+		return 0, false
+	}
+	mac := hmac.New(sha256.New, []byte(p.secret))
+	mac.Write([]byte(parts[0] + "." + parts[1]))
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
+		return 0, false
+	}
+	return uid, true
+}
+
+func (p *pwaServer) currentUser(r *http.Request) (*HubUser, bool) {
+	if c, err := r.Cookie(pwaSessionCookieName); err == nil && c.Value != "" {
+		if uid, ok := p.verifyToken(c.Value); ok {
+			if u, err := p.store.GetUserByID(uid); err == nil {
+				return u, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (p *pwaServer) withAuth(next func(http.ResponseWriter, *http.Request, *HubUser)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, ok := p.currentUser(r)
+		if !ok {
+			writePWAError(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		next(w, r, u)
+	}
+}
+
+func (p *pwaServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	u, err := p.store.Authenticate(req.Username, req.Password)
+	if err != nil {
+		writePWAError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	exp := time.Now().Add(pwaSessionTTL).Unix()
+	token := p.signToken(u.ID, exp)
+	http.SetCookie(w, &http.Cookie{
+		Name:     pwaSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Unix(exp, 0),
+		MaxAge:   int(pwaSessionTTL.Seconds()),
+	})
+	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     pwaSessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (p *pwaServer) handleMe(w http.ResponseWriter, _ *http.Request, u *HubUser) {
+	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+// --- Search & Local ---
+
+func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writePWAJSON(w, http.StatusOK, map[string]any{"local": []HubTrack{}, "online": []HubTrack{}})
+		return
+	}
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAError(w, http.StatusServiceUnavailable, "音乐模块未启用")
+		return
+	}
+	local := bridgeToHubTracks(mod.ListLocalTracks(q, 20))
+	onlineRaw, err := mod.SearchOnlineTracks(r.Context(), q, 20)
+	online := bridgeToHubTracks(onlineRaw)
+	resp := map[string]any{"local": local, "online": online}
+	if err != nil {
+		resp["online_error"] = err.Error()
+	}
+	writePWAJSON(w, http.StatusOK, resp)
+}
+
+func (p *pwaServer) handleLocal(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAJSON(w, http.StatusOK, map[string]any{"tracks": []HubTrack{}})
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	writePWAJSON(w, http.StatusOK, map[string]any{"tracks": bridgeToHubTracks(mod.ListLocalTracks(q, 100))})
+}
+
+// --- Favorites & History ---
+
+func (p *pwaServer) handleFavorites(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := p.store.ListFavorites(u.ID)
+		if err != nil {
+			writePWAError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"tracks": list})
+	case http.MethodPost:
+		var t HubTrack
+		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+			writePWAError(w, http.StatusBadRequest, "曲目格式错误")
+			return
+		}
+		saved, err := p.store.AddFavorite(u.ID, t)
+		if err != nil {
+			writePWAError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"track": saved})
+	case http.MethodDelete:
+		key := strings.TrimSpace(r.URL.Query().Get("track_key"))
+		if key == "" {
+			writePWAError(w, http.StatusBadRequest, "缺少 track_key")
+			return
+		}
+		if err := p.store.RemoveFavorite(u.ID, key); err != nil {
+			writePWAError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+	}
+}
+
+func (p *pwaServer) handleHistory(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	items, err := p.store.ListHistory(u.ID, 60)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// --- Playlists ---
+
+func (p *pwaServer) handlePlaylists(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := p.store.ListPlaylists(u.ID)
+		if err != nil {
+			writePWAError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"playlists": list})
+	case http.MethodPost:
+		var req struct {
+			Name       string `json:"name"`
+			Visibility string `json:"visibility"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writePWAError(w, http.StatusBadRequest, "参数错误")
+			return
+		}
+		pl, err := p.store.CreatePlaylist(u.ID, req.Name, "", "custom", "", req.Visibility)
+		if err != nil {
+			writePWAError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl})
+	default:
+		writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+	}
+}
+
+func (p *pwaServer) handlePlaylistSub(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	rel := strings.TrimPrefix(r.URL.Path, "/api/v1/playlists/")
+	parts := strings.Split(strings.Trim(rel, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writePWAError(w, http.StatusNotFound, "歌单不存在")
+		return
+	}
+	pid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		writePWAError(w, http.StatusBadRequest, "无效的歌单 ID")
+		return
+	}
+
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			pl, tracks, err := p.store.GetPlaylistWithTracks(u.ID, pid)
+			if err != nil {
+				writePWAError(w, http.StatusNotFound, "歌单不存在")
+				return
+			}
+			writePWAJSON(w, http.StatusOK, map[string]any{"playlist": pl, "tracks": tracks})
+		case http.MethodDelete:
+			if err := p.store.DeletePlaylist(u.ID, pid); err != nil {
+				writePWAError(w, http.StatusNotFound, "无法删除歌单")
+				return
+			}
+			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+		}
+		return
+	}
+
+	switch parts[1] {
+	case "tracks":
+		switch r.Method {
+		case http.MethodPost:
+			var t HubTrack
+			if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+				writePWAError(w, http.StatusBadRequest, "曲目格式错误")
+				return
+			}
+			if err := p.store.AddTrackToPlaylist(u.ID, pid, t); err != nil {
+				writePWAError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case http.MethodDelete:
+			key := strings.TrimSpace(r.URL.Query().Get("track_key"))
+			if err := p.store.RemoveTrackFromPlaylist(u.ID, pid, key); err != nil {
+				writePWAError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			writePWAError(w, http.StatusMethodNotAllowed, "不支持的方法")
+		}
+	case "sync":
+		if r.Method != http.MethodPost {
+			writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+			return
+		}
+		var req struct {
+			Cookie string `json:"cookie"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		pl, _, err := p.store.GetPlaylistWithTracks(u.ID, pid)
+		if err != nil || pl.SourceType != "wy" || pl.SourceID == "" {
+			writePWAError(w, http.StatusBadRequest, "仅支持同步网易云导入的歌单")
+			return
+		}
+		detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), pl.SourceID, req.Cookie)
+		if err != nil {
+			writePWAError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		updated, err := p.store.UpsertExternalPlaylist(u.ID, "wy", detail.ID, detail.Name, detail.CoverImgURL, wyTracksToHub(detail.Tracks))
+		if err != nil {
+			writePWAError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{"playlist": updated})
+	default:
+		writePWAError(w, http.StatusNotFound, "接口不存在")
+	}
+}
+
+// --- NetEase Import ---
+
+func (p *pwaServer) handleImportWYUser(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		UID    string `json:"uid"`
+		Cookie string `json:"cookie"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	list, err := lxgo.FetchWYUserPlaylists(r.Context(), req.UID, req.Cookie)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"playlists": list})
+}
+
+func (p *pwaServer) handleImportWYPlaylist(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var req struct {
+		PlaylistID string `json:"playlist_id"`
+		Cookie     string `json:"cookie"`
+		Target     string `json:"target"` // "playlist" (默认) 或 "favorites"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	detail, err := lxgo.FetchWYPlaylistDetail(r.Context(), req.PlaylistID, req.Cookie)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	tracks := wyTracksToHub(detail.Tracks)
+	if strings.EqualFold(req.Target, "favorites") {
+		added := 0
+		for _, t := range tracks {
+			if _, err := p.store.AddFavorite(u.ID, t); err == nil {
+				added++
+			}
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{
+			"mode":        "favorites",
+			"name":        detail.Name,
+			"track_count": added,
+		})
+		return
+	}
+	pl, err := p.store.UpsertExternalPlaylist(u.ID, "wy", detail.ID, detail.Name, detail.CoverImgURL, tracks)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"mode":     "playlist",
+		"playlist": pl,
+	})
+}
+
+// --- 302 Direct Audio Stream ---
+
+func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAError(w, http.StatusServiceUnavailable, "音乐模块未启用")
+		return
+	}
+	trackKey := strings.TrimSpace(r.URL.Query().Get("track_key"))
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	sourceID := strings.TrimSpace(r.URL.Query().Get("source_id"))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	singer := strings.TrimSpace(r.URL.Query().Get("singer"))
+	localPath := strings.TrimSpace(r.URL.Query().Get("local_path"))
+
+	if trackKey != "" {
+		if saved, err := p.store.GetTrack(trackKey); err == nil && saved != nil {
+			if source == "" {
+				source = saved.Source
+			}
+			if sourceID == "" {
+				sourceID = saved.SourceID
+			}
+			if name == "" {
+				name = saved.Name
+			}
+			if singer == "" {
+				singer = saved.Singer
+			}
+			if localPath == "" {
+				localPath = saved.LocalPath
+			}
+		}
+	}
+
+	if source == "local" || localPath != "" {
+		if localPath == "" && strings.HasPrefix(trackKey, "local:") {
+			localPath = strings.TrimPrefix(trackKey, "local:")
+		}
+		if !mod.IsAllowedLocalPath(localPath) {
+			writePWAError(w, http.StatusForbidden, "文件路径不在允许目录内")
+			return
+		}
+		if r.Header.Get("Range") == "" || strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+			_ = p.store.RecordHistory(u.ID, "pwa", HubTrack{
+				TrackKey:  "local:" + localPath,
+				Source:    "local",
+				Name:      name,
+				Singer:    singer,
+				LocalPath: localPath,
+			})
+		}
+		http.ServeFile(w, r, localPath)
+		return
+	}
+
+	// 在线曲目：直接返回 HTTP 302 跳转到 musicUrl，音频流量不经过 Cloudflare/OneCloud！
+	directURL, err := mod.ResolveDirectURL(r.Context(), source, sourceID, name, singer)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, "获取播放直链失败: "+err.Error())
+		return
+	}
+	if _, err := url.ParseRequestURI(directURL); err != nil {
+		writePWAError(w, http.StatusBadGateway, "无效的播放直链")
+		return
+	}
+	_ = p.store.RecordHistory(u.ID, "pwa", HubTrack{
+		TrackKey: trackKey,
+		Source:   source,
+		SourceID: sourceID,
+		Name:     name,
+		Singer:   singer,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, directURL, http.StatusFound)
+}
+
+// --- Speaker Remote Cast & Control ---
+
+func (p *pwaServer) handleSpeakerStatus(w http.ResponseWriter, _ *http.Request, _ *HubUser) {
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAJSON(w, http.StatusOK, music.SpeakerPlaybackSnapshot{State: "idle"})
+		return
+	}
+	writePWAJSON(w, http.StatusOK, mod.SpeakerStatus())
+}
+
+func (p *pwaServer) handleSpeakerPlay(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAError(w, http.StatusServiceUnavailable, "音乐模块未启用")
+		return
+	}
+	var req struct {
+		Tracks     []HubTrack `json:"tracks"`
+		StartIndex int        `json:"start_index"`
+		Announce   string     `json:"announce"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tracks) == 0 {
+		writePWAError(w, http.StatusBadRequest, "缺少播放曲目")
+		return
+	}
+	idx := req.StartIndex
+	if idx < 0 || idx >= len(req.Tracks) {
+		idx = 0
+	}
+	_ = p.store.RecordHistory(u.ID, "xiaoai", req.Tracks[idx])
+	if err := mod.PlayTracksOnSpeaker(hubToBridgeTracks(req.Tracks), idx, req.Announce); err != nil {
+		writePWAError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (p *pwaServer) handleSpeakerControl(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodPost {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	mod := p.app.MusicModule()
+	if mod == nil {
+		writePWAError(w, http.StatusServiceUnavailable, "音乐模块未启用")
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writePWAError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if err := mod.ControlSpeaker(req.Action); err != nil {
+		writePWAError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Helpers ---
+
+func wyTracksToHub(in []lxgo.WYTrack) []HubTrack {
+	out := make([]HubTrack, 0, len(in))
+	for _, t := range in {
+		out = append(out, HubTrack{
+			TrackKey:   "lx:wy:" + t.ID,
+			Source:     "wy",
+			SourceID:   t.ID,
+			Name:       t.Name,
+			Singer:     t.Singer,
+			Album:      t.Album,
+			DurationMs: t.DurationMs,
+			PicURL:     t.PicURL,
+		})
+	}
+	return out
+}
+
+func bridgeToHubTracks(in []music.BridgeTrack) []HubTrack {
+	out := make([]HubTrack, 0, len(in))
+	for _, t := range in {
+		out = append(out, HubTrack{
+			TrackKey:   t.TrackKey,
+			Source:     t.Source,
+			SourceID:   t.SourceID,
+			Name:       t.Name,
+			Singer:     t.Singer,
+			Album:      t.Album,
+			DurationMs: t.DurationMs,
+			PicURL:     t.PicURL,
+			LocalPath:  t.LocalPath,
+		})
+	}
+	return out
+}
+
+func hubToBridgeTracks(in []HubTrack) []music.BridgeTrack {
+	out := make([]music.BridgeTrack, 0, len(in))
+	for _, t := range in {
+		nt := normalizeTrack(t)
+		out = append(out, music.BridgeTrack{
+			TrackKey:   nt.TrackKey,
+			Source:     nt.Source,
+			SourceID:   nt.SourceID,
+			Name:       nt.Name,
+			Singer:     nt.Singer,
+			Album:      nt.Album,
+			DurationMs: nt.DurationMs,
+			PicURL:     nt.PicURL,
+			LocalPath:  nt.LocalPath,
+		})
+	}
+	return out
+}
+
+func writePWAJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writePWAError(w http.ResponseWriter, status int, msg string) {
+	writePWAJSON(w, status, map[string]string{"error": msg})
+}

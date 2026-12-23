@@ -74,6 +74,7 @@ type AppConfig struct {
 	// 错误回退提示(error_message) 都不挂前缀——那些不是 AI 真正生成的内容。
 	ReplyPrefix string            `yaml:"reply_prefix"`
 	RequestLog  RequestLogConfig  `yaml:"request_log"`
+	PWA         PWAConfig         `yaml:"pwa"`
 	Music       music.MusicConfig `yaml:"music"`
 }
 

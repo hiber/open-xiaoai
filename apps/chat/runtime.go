@@ -16,6 +16,8 @@ type appRuntime struct {
 	speaker            *Speaker
 	musicModule        *music.Module
 	requestLogger      *RequestLogger
+	musicStore         *MusicStore
+	pwaServer          *pwaServer
 	lastConnectionHost string
 }
 
@@ -33,6 +35,127 @@ func (a *appRuntime) RequestLogger() *RequestLogger {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.requestLogger
+}
+
+func (a *appRuntime) InitPWA() error {
+	cfg := a.Config()
+	if !cfg.PWA.IsEnabled() {
+		return nil
+	}
+	store, err := OpenMusicStore(cfg.PWA.ResolvedDBPath())
+	if err != nil {
+		return err
+	}
+	if err := store.SyncConfigUsers(cfg.PWA.Users); err != nil {
+		_ = store.Close()
+		return err
+	}
+	secret, err := store.GetOrCreateSessionSecret(cfg.PWA.SessionSecret)
+	if err != nil {
+		_ = store.Close()
+		return err
+	}
+	a.mu.Lock()
+	a.musicStore = store
+	a.pwaServer = newPWAServer(a, store, secret)
+	mod := a.musicModule
+	a.mu.Unlock()
+	if mod != nil {
+		a.attachMusicHubHooks(mod)
+	}
+	return nil
+}
+
+func (a *appRuntime) ClosePWA() {
+	a.mu.Lock()
+	store := a.musicStore
+	a.musicStore = nil
+	a.pwaServer = nil
+	a.mu.Unlock()
+	if store != nil {
+		_ = store.Close()
+	}
+}
+
+func (a *appRuntime) PWAServer() *pwaServer {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.pwaServer
+}
+
+func (a *appRuntime) resolveActiveVoiceUser() (*HubUser, bool) {
+	a.mu.RLock()
+	store := a.musicStore
+	logger := a.requestLogger
+	a.mu.RUnlock()
+	if store == nil {
+		return nil, false
+	}
+	var vpID, vpName string
+	if logger != nil {
+		vpID, vpName = logger.LatestVoiceprint()
+	}
+	u, err := store.ResolveVoiceprintUser(vpID, vpName)
+	if err != nil {
+		return nil, false
+	}
+	return u, true
+}
+
+func (a *appRuntime) attachMusicHubHooks(mod *music.Module) {
+	if mod == nil {
+		return
+	}
+	mod.SetHubHooks(&music.HubHooks{
+		LookupPlaylist: func(name string) (string, []music.BridgeTrack, bool) {
+			u, ok := a.resolveActiveVoiceUser()
+			if !ok {
+				return "", nil, false
+			}
+			a.mu.RLock()
+			store := a.musicStore
+			a.mu.RUnlock()
+			if store == nil {
+				return "", nil, false
+			}
+			pl, tracks, err := store.FindPlaylistByName(u.ID, name)
+			if err != nil || pl == nil || len(tracks) == 0 {
+				return "", nil, false
+			}
+			return pl.Name, hubToBridgeTracks(tracks), true
+		},
+		AddFavorite: func(tr music.BridgeTrack) error {
+			u, ok := a.resolveActiveVoiceUser()
+			if !ok {
+				return nil
+			}
+			a.mu.RLock()
+			store := a.musicStore
+			a.mu.RUnlock()
+			if store == nil {
+				return nil
+			}
+			_, err := store.AddFavorite(u.ID, bridgeToHubTracks([]music.BridgeTrack{tr})[0])
+			return err
+		},
+		ListFavorites: func() ([]music.BridgeTrack, error) {
+			u, ok := a.resolveActiveVoiceUser()
+			if !ok {
+				return nil, nil
+			}
+			a.mu.RLock()
+			store := a.musicStore
+			a.mu.RUnlock()
+			if store == nil {
+				return nil, nil
+			}
+			favs, err := store.ListFavorites(u.ID)
+			if err != nil {
+				return nil, err
+			}
+			return hubToBridgeTracks(favs), nil
+		},
+	})
 }
 
 func (a *appRuntime) Config() *AppConfig {
@@ -69,6 +192,7 @@ func (a *appRuntime) StartInitialMusic(ctx context.Context) error {
 	if err := module.Start(ctx); err != nil {
 		return err
 	}
+	a.attachMusicHubHooks(module)
 	a.mu.Lock()
 	a.musicModule = module
 	a.mu.Unlock()
@@ -124,7 +248,14 @@ func (a *appRuntime) ApplyConfig(cfg *AppConfig) (adminApplyResult, error) {
 	if a.requestLogger != nil {
 		a.requestLogger.UpdateConfig(cfg.RequestLog)
 	}
+	store := a.musicStore
 	a.mu.Unlock()
+	if newMusic != nil {
+		a.attachMusicHubHooks(newMusic)
+	}
+	if store != nil {
+		_ = store.SyncConfigUsers(cfg.PWA.Users)
+	}
 
 	return adminApplyResult{
 		MusicReloaded:   cfg.Music.Enabled,

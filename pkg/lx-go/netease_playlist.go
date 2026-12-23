@@ -1,0 +1,298 @@
+package lxgo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// WYPlaylistSummary 网易云用户歌单摘要。
+type WYPlaylistSummary struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	TrackCount  int    `json:"track_count"`
+	CoverImgURL string `json:"cover_url"`
+	CreatorUID  string `json:"creator_uid"`
+	CreatorName string `json:"creator_name"`
+	SpecialType int    `json:"special_type"`
+	IsLiked     bool   `json:"is_liked"`
+	IsCreated   bool   `json:"is_created"`
+}
+
+// WYTrack 网易云歌单/专辑内的单曲元数据。
+type WYTrack struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Singer     string `json:"singer"`
+	Album      string `json:"album"`
+	DurationMs int64  `json:"duration_ms"`
+	PicURL     string `json:"pic_url"`
+}
+
+// WYPlaylistDetail 网易云歌单完整信息（含全部曲目）。
+type WYPlaylistDetail struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	CoverImgURL string    `json:"cover_url"`
+	TrackCount  int       `json:"track_count"`
+	Tracks      []WYTrack `json:"tracks"`
+}
+
+var (
+	wyDigitsRe     = regexp.MustCompile(`^\d+$`)
+	wyIDQueryRe    = regexp.MustCompile(`[?&]id=(\d+)`)
+	wyPlaylistPath = regexp.MustCompile(`/playlist/(\d+)`)
+	wyUserPath     = regexp.MustCompile(`/user(?:/home)?/(\d+)`)
+)
+
+// ParseWYPlaylistID 从纯数字 ID、网易云分享链接或带文字的分享口令中提取歌单 ID。
+func ParseWYPlaylistID(input string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	if wyDigitsRe.MatchString(s) {
+		return s
+	}
+	if m := wyIDQueryRe.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	if m := wyPlaylistPath.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// ParseWYUserID 从纯数字 UID 或网易云个人主页链接中提取用户 UID。
+func ParseWYUserID(input string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	if wyDigitsRe.MatchString(s) {
+		return s
+	}
+	if m := wyIDQueryRe.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	if m := wyUserPath.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func wyHeaders(cookie string) map[string]string {
+	h := map[string]string{
+		"Referer": "https://music.163.com/",
+		"Origin":  "https://music.163.com",
+	}
+	if c := strings.TrimSpace(cookie); c != "" {
+		if !strings.Contains(c, "=") {
+			c = "MUSIC_U=" + c
+		}
+		h["Cookie"] = c
+	}
+	return h
+}
+
+// FetchWYUserPlaylists 拉取指定网易云用户的「喜欢的音乐」、自建歌单与收藏歌单。
+func FetchWYUserPlaylists(ctx context.Context, uidOrURL, cookie string) ([]WYPlaylistSummary, error) {
+	uid := ParseWYUserID(uidOrURL)
+	if uid == "" {
+		return nil, fmt.Errorf("无法解析网易云用户 UID: %q", uidOrURL)
+	}
+	u := fmt.Sprintf("https://music.163.com/api/user/playlist?uid=%s&limit=100&offset=0", url.QueryEscape(uid))
+	var resp struct {
+		Code     int `json:"code"`
+		Playlist []struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			TrackCount  int    `json:"trackCount"`
+			CoverImgURL string `json:"coverImgUrl"`
+			SpecialType int    `json:"specialType"`
+			Creator     struct {
+				UserID   int64  `json:"userId"`
+				Nickname string `json:"nickname"`
+			} `json:"creator"`
+		} `json:"playlist"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(cookie), &resp); err != nil {
+		return nil, fmt.Errorf("拉取网易云用户歌单失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("网易云返回异常状态码: %d", resp.Code)
+	}
+	out := make([]WYPlaylistSummary, 0, len(resp.Playlist))
+	for _, p := range resp.Playlist {
+		creatorUID := strconv.FormatInt(p.Creator.UserID, 10)
+		out = append(out, WYPlaylistSummary{
+			ID:          strconv.FormatInt(p.ID, 10),
+			Name:        strings.TrimSpace(p.Name),
+			TrackCount:  p.TrackCount,
+			CoverImgURL: p.CoverImgURL,
+			CreatorUID:  creatorUID,
+			CreatorName: strings.TrimSpace(p.Creator.Nickname),
+			SpecialType: p.SpecialType,
+			IsLiked:     p.SpecialType == 5,
+			IsCreated:   creatorUID == uid,
+		})
+	}
+	return out, nil
+}
+
+type wyRawTrack struct {
+	ID int64  `json:"id"`
+	Name string `json:"name"`
+	DT int64  `json:"dt"`
+	AR []struct {
+		Name string `json:"name"`
+	} `json:"ar"`
+	AL struct {
+		Name   string `json:"name"`
+		PicURL string `json:"picUrl"`
+	} `json:"al"`
+}
+
+func convertWYTrack(t wyRawTrack) WYTrack {
+	singers := make([]string, 0, len(t.AR))
+	for _, a := range t.AR {
+		if n := strings.TrimSpace(a.Name); n != "" {
+			singers = append(singers, n)
+		}
+	}
+	return WYTrack{
+		ID:         strconv.FormatInt(t.ID, 10),
+		Name:       strings.TrimSpace(t.Name),
+		Singer:     strings.Join(singers, "、"),
+		Album:      strings.TrimSpace(t.AL.Name),
+		DurationMs: t.DT,
+		PicURL:     t.AL.PicURL,
+	}
+}
+
+// FetchWYPlaylistDetail 拉取网易云歌单详情及全部曲目（自动分批补齐超出首屏的 trackIds）。
+func FetchWYPlaylistDetail(ctx context.Context, playlistIDOrURL, cookie string) (*WYPlaylistDetail, error) {
+	pid := ParseWYPlaylistID(playlistIDOrURL)
+	if pid == "" {
+		return nil, fmt.Errorf("无法解析网易云歌单 ID: %q", playlistIDOrURL)
+	}
+	u := fmt.Sprintf("https://music.163.com/api/v6/playlist/detail?id=%s&n=1000&s=0", url.QueryEscape(pid))
+	var resp struct {
+		Code     int `json:"code"`
+		Playlist struct {
+			ID          int64        `json:"id"`
+			Name        string       `json:"name"`
+			Description string       `json:"description"`
+			CoverImgURL string       `json:"coverImgUrl"`
+			TrackCount  int          `json:"trackCount"`
+			Tracks      []wyRawTrack `json:"tracks"`
+			TrackIDs    []struct {
+				ID int64 `json:"id"`
+			} `json:"trackIds"`
+		} `json:"playlist"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(cookie), &resp); err != nil {
+		return nil, fmt.Errorf("拉取网易云歌单详情失败: %w", err)
+	}
+	if resp.Code != 200 || resp.Playlist.ID == 0 {
+		return nil, fmt.Errorf("网易云歌单不可访问或不存在 (code=%d)", resp.Code)
+	}
+
+	known := make(map[int64]WYTrack, len(resp.Playlist.Tracks))
+	for _, rt := range resp.Playlist.Tracks {
+		if rt.ID != 0 {
+			known[rt.ID] = convertWYTrack(rt)
+		}
+	}
+
+	// 若 trackIds 比 tracks 多，按每批 200 首调用 song/detail 补全。
+	var missing []int64
+	if len(resp.Playlist.TrackIDs) > len(known) {
+		for _, item := range resp.Playlist.TrackIDs {
+			if item.ID != 0 {
+				if _, ok := known[item.ID]; !ok {
+					missing = append(missing, item.ID)
+				}
+			}
+		}
+	}
+	for i := 0; i < len(missing); i += 200 {
+		end := i + 200
+		if end > len(missing) {
+			end = len(missing)
+		}
+		batchTracks, err := fetchWYSongDetailsBatch(ctx, missing[i:end], cookie)
+		if err != nil {
+			// 容错：部分批次失败不影响已拿到的曲目
+			continue
+		}
+		for _, bt := range batchTracks {
+			if id, err := strconv.ParseInt(bt.ID, 10, 64); err == nil {
+				known[id] = bt
+			}
+		}
+	}
+
+	var ordered []WYTrack
+	if len(resp.Playlist.TrackIDs) > 0 {
+		ordered = make([]WYTrack, 0, len(resp.Playlist.TrackIDs))
+		for _, item := range resp.Playlist.TrackIDs {
+			if t, ok := known[item.ID]; ok && t.Name != "" {
+				ordered = append(ordered, t)
+			}
+		}
+	} else {
+		ordered = make([]WYTrack, 0, len(resp.Playlist.Tracks))
+		for _, rt := range resp.Playlist.Tracks {
+			t := convertWYTrack(rt)
+			if t.Name != "" {
+				ordered = append(ordered, t)
+			}
+		}
+	}
+
+	return &WYPlaylistDetail{
+		ID:          strconv.FormatInt(resp.Playlist.ID, 10),
+		Name:        strings.TrimSpace(resp.Playlist.Name),
+		Description: strings.TrimSpace(resp.Playlist.Description),
+		CoverImgURL: resp.Playlist.CoverImgURL,
+		TrackCount:  len(ordered),
+		Tracks:      ordered,
+	}, nil
+}
+
+func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	cItems := make([]map[string]int64, 0, len(ids))
+	for _, id := range ids {
+		cItems = append(cItems, map[string]int64{"id": id})
+	}
+	cJSON, err := json.Marshal(cItems)
+	if err != nil {
+		return nil, err
+	}
+	form := url.Values{"c": {string(cJSON)}}
+	h := wyHeaders(cookie)
+	h["Content-Type"] = "application/x-www-form-urlencoded"
+	var resp struct {
+		Code  int          `json:"code"`
+		Songs []wyRawTrack `json:"songs"`
+	}
+	if err := nativeDo(ctx, "POST", "https://music.163.com/api/v3/song/detail", []byte(form.Encode()), h, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]WYTrack, 0, len(resp.Songs))
+	for _, s := range resp.Songs {
+		if s.ID != 0 {
+			out = append(out, convertWYTrack(s))
+		}
+	}
+	return out, nil
+}

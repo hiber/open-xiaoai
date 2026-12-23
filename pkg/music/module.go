@@ -25,6 +25,7 @@ type Module struct {
 	fileSrv      *FileServer
 	player       *Player
 	lx           lxResolver
+	hubHooks     *HubHooks
 	ctx          context.Context
 	cancel       context.CancelFunc
 	refreshWg    sync.WaitGroup
@@ -601,6 +602,13 @@ func (m *Module) applyDefaultStoryContext(intent PlayIntent) PlayIntent {
 }
 
 func (m *Module) handlePlay(keyword string) bool {
+	if plName, ok := parsePlaylistVoiceQuery(keyword); ok && m.hubHooks != nil && m.hubHooks.LookupPlaylist != nil {
+		if matchedName, tracks, found := m.hubHooks.LookupPlaylist(plName); found && len(tracks) > 0 {
+			log.Printf("🎵 [music/hub] 语音命中歌单 %q (%d 首)", matchedName, len(tracks))
+			_ = m.PlayTracksOnSpeaker(tracks, 0, fmt.Sprintf("好的，开始播放歌单%s，共%d首歌", matchedName, len(tracks)))
+			return true
+		}
+	}
 	if artist, ok := ParseArtistIntent(keyword); ok {
 		return m.handleArtistPlay(artist)
 	}
