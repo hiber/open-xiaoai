@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"log"
@@ -288,4 +289,50 @@ func (l *RequestLogger) append(entry RequestLogEntry) {
 	if _, err := f.Write(data); err != nil {
 		log.Printf("⚠️ [request-log] 写入失败: %v", err)
 	}
+}
+
+// ReadRecentRequests 倒序读取最近的语音指令记录（仅返回 event=="request" 且有文本的条目）。
+func (l *RequestLogger) ReadRecentRequests(limit int) ([]RequestLogEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	l.mu.Lock()
+	path := l.filePath
+	l.mu.Unlock()
+	if path == "" {
+		return []RequestLogEntry{}, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []RequestLogEntry{}, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	all := make([]RequestLogEntry, 0, limit)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ent RequestLogEntry
+		if err := json.Unmarshal([]byte(line), &ent); err != nil {
+			continue
+		}
+		if ent.Event != "request" || strings.TrimSpace(ent.Text) == "" {
+			continue
+		}
+		all = append(all, ent)
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all, nil
 }

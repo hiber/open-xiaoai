@@ -115,4 +115,13 @@ func TestRequestLoggerRoutesAndVoiceprint(t *testing.T) {
 	if entries[4].Route != "interrupt" || entries[4].Keyword != "闭嘴" {
 		t.Fatalf("unexpected entry[4]: %+v", entries[4])
 	}
+
+	// Verify ReadRecentRequests returns reverse-chronological request-only entries.
+	recent, err := logger.ReadRecentRequests(10)
+	if err != nil || len(recent) != 4 {
+		t.Fatalf("ReadRecentRequests: err=%v len=%d", err, len(recent))
+	}
+	if recent[0].Text != "闭嘴" || recent[3].SpeakerName != "爸爸" {
+		t.Fatalf("unexpected recent order: %+v", recent)
+	}
 }

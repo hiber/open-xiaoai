@@ -136,6 +136,7 @@ func handleConnection(conn *websocket.Conn, r *http.Request, app *appRuntime) {
 	}
 
 	if disposeConnection(conn) {
+		app.OnSpeakerDisconnected()
 		log.Printf("❌ 已断开连接: %s", r.RemoteAddr)
 	} else {
 		log.Printf("❌ 旧连接已被顶替并关闭: %s（不影响当前连接）", r.RemoteAddr)
@@ -144,6 +145,16 @@ func handleConnection(conn *websocket.Conn, r *http.Request, app *appRuntime) {
 
 func initConnection(conn *websocket.Conn, r *http.Request, app *appRuntime) (replaced bool) {
 	replaced = connect.GetMessageManager().Init(conn)
+	app.OnSpeakerConnected(r.RemoteAddr, r.URL.Query().Get("name"))
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		if res, err := app.speaker.runShell("cat /proc/sys/kernel/hostname 2>/dev/null", 5000); err == nil && res != nil {
+			if model := strings.TrimSpace(res.Stdout); model != "" {
+				app.UpdateSpeakerModel(model)
+				log.Printf("🔊 已识别小爱设备: model=%s name=%s", model, app.ConnectedSpeaker().Name)
+			}
+		}
+	}()
 
 	// 连接感知 base_url：客户端用哪个 host 连上来，就用同一 host 拼音乐 URL（支持 LAN/Tailscale）
 	if r.Host != "" {

@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=9" />
+  <link rel="stylesheet" href="/style.css?v=10" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -123,7 +123,7 @@
       <!-- 小爱遥控页 -->
       <section id="tab-speaker" class="tab-panel hidden">
         <div class="card speaker-card">
-          <div class="speaker-title">小爱音箱实时状态</div>
+          <div id="speaker-device-title" class="speaker-title">小爱音箱实时状态</div>
           <div id="speaker-now" class="speaker-now">正在获取...</div>
           <div class="speaker-controls">
             <button class="btn" data-ctl="prev">⏮ 上一首</button>
@@ -133,6 +133,12 @@
             <button class="btn danger" data-ctl="stop">⏹ 停止</button>
           </div>
         </div>
+        <div class="section-head" style="margin-top:16px">
+          <h2>🗣️ 语音历史</h2>
+          <button id="btn-refresh-speaker-history" class="btn small">刷新</button>
+        </div>
+        <div id="speaker-history-scope" class="muted small" style="margin-bottom:8px"></div>
+        <div id="speaker-history-list"></div>
       </section>
     </main>
 
@@ -155,7 +161,7 @@
       <button class="tab-btn active" data-tab="discover">✨<span>发现</span></button>
       <button class="tab-btn" data-tab="playlists">🎵<span>歌单</span></button>
       <button class="tab-btn" data-tab="history">🕘<span>历史</span></button>
-      <button class="tab-btn" data-tab="speaker">🔊<span>小爱</span></button>
+      <button class="tab-btn" data-tab="speaker">🔊<span id="tab-speaker-label">小爱</span></button>
     </nav>
   </div>
 
@@ -296,6 +302,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=9"></script>
+  <script src="/app.js?v=10"></script>
 </body>
 </html>

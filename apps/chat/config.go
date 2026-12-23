@@ -69,6 +69,7 @@ type AppConfig struct {
 	CustomReplies      []CustomReply   `yaml:"custom_replies"`
 	Greeting           string          `yaml:"greeting"`
 	GreetingQuietHours string          `yaml:"greeting_quiet_hours"`
+	SpeakerName        string          `yaml:"speaker_name,omitempty"`
 	ErrorMessage       string          `yaml:"error_message"`
 	// ReplyPrefix 在 AI 第一句 TTS 之前播一段固定前缀，用于让用户区分
 	// "这是 AI 在说" vs "这是小爱原生回复 / 音乐 / 系统提示音"。

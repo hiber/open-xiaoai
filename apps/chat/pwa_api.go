@@ -133,8 +133,9 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	// 302 直连音频流（在线歌曲直跳 musicUrl，本地文件支持 Range）
 	mux.HandleFunc("/api/v1/stream", p.withAuth(p.handleStream))
 
-	// 小爱音箱遥控与投送
+	// 小爱音箱遥控、状态与语音历史
 	mux.HandleFunc("/api/v1/speaker/status", p.withAuth(p.handleSpeakerStatus))
+	mux.HandleFunc("/api/v1/speaker/history", p.withAuth(p.handleSpeakerHistory))
 	mux.HandleFunc("/api/v1/speaker/play", p.withAuth(p.handleSpeakerPlay))
 	mux.HandleFunc("/api/v1/speaker/control", p.withAuth(p.handleSpeakerControl))
 }
@@ -1627,12 +1628,72 @@ func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubU
 // --- Speaker Remote Cast & Control ---
 
 func (p *pwaServer) handleSpeakerStatus(w http.ResponseWriter, _ *http.Request, _ *HubUser) {
-	mod := p.app.MusicModule()
-	if mod == nil {
-		writePWAJSON(w, http.StatusOK, music.SpeakerPlaybackSnapshot{State: "idle"})
+	snap := music.SpeakerPlaybackSnapshot{State: "idle"}
+	if mod := p.app.MusicModule(); mod != nil {
+		snap = mod.SpeakerStatus()
+	}
+	dev := p.app.ConnectedSpeaker()
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"state":       snap.State,
+		"current":     snap.Current,
+		"queue_count": snap.QueueCount,
+		"device":      dev,
+	})
+}
+
+func (p *pwaServer) handleSpeakerHistory(w http.ResponseWriter, r *http.Request, u *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
-	writePWAJSON(w, http.StatusOK, mod.SpeakerStatus())
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	logger := p.app.RequestLogger()
+	if logger == nil {
+		writePWAJSON(w, http.StatusOK, map[string]any{"items": []RequestLogEntry{}, "scope": "all"})
+		return
+	}
+	if u.Role != "admin" && strings.TrimSpace(u.VoiceprintID) == "" && strings.TrimSpace(u.VoiceprintName) == "" {
+		writePWAJSON(w, http.StatusOK, map[string]any{
+			"items": []RequestLogEntry{},
+			"scope": "unbound",
+			"hint":  "未绑定小爱声纹，点击顶部昵称设置声纹昵称后即可查看你的专属小爱历史",
+		})
+		return
+	}
+	raw, err := logger.ReadRecentRequests(300)
+	if err != nil {
+		writePWAError(w, http.StatusInternalServerError, "读取语音历史失败: "+err.Error())
+		return
+	}
+	if u.Role == "admin" {
+		if len(raw) > limit {
+			raw = raw[:limit]
+		}
+		writePWAJSON(w, http.StatusOK, map[string]any{
+			"items": raw,
+			"scope": "all",
+		})
+		return
+	}
+	filtered := make([]RequestLogEntry, 0, limit)
+	for _, ent := range raw {
+		matchID := u.VoiceprintID != "" && ent.SpeakerID == u.VoiceprintID
+		matchName := u.VoiceprintName != "" && strings.EqualFold(strings.TrimSpace(ent.SpeakerName), strings.TrimSpace(u.VoiceprintName))
+		if matchID || matchName {
+			filtered = append(filtered, ent)
+			if len(filtered) >= limit {
+				break
+			}
+		}
+	}
+	writePWAJSON(w, http.StatusOK, map[string]any{
+		"items":           filtered,
+		"scope":           "voiceprint",
+		"voiceprint_name": u.VoiceprintName,
+	})
 }
 
 func (p *pwaServer) handleSpeakerPlay(w http.ResponseWriter, r *http.Request, u *HubUser) {

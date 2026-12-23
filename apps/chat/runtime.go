@@ -2,11 +2,46 @@ package main
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	lxgo "github.com/cxjava/open-xiaoai/pkg/lx-go"
 	"github.com/cxjava/open-xiaoai/pkg/music"
 )
+
+type ConnectedSpeakerInfo struct {
+	Connected  bool   `json:"connected"`
+	Name       string `json:"name"`
+	Model      string `json:"model,omitempty"`
+	RemoteAddr string `json:"remote_addr,omitempty"`
+}
+
+func friendlySpeakerModelName(model string) string {
+	m := strings.ToUpper(strings.TrimSpace(model))
+	switch m {
+	case "LX06":
+		return "小爱 Pro"
+	case "LX04":
+		return "小爱触屏"
+	case "LX05", "L05B", "L05C":
+		return "小爱 Play"
+	case "L06A":
+		return "小爱音箱"
+	case "L09A", "L09B":
+		return "小爱 Art"
+	case "L15A":
+		return "Sound"
+	case "L16A":
+		return "Sound Pro"
+	case "S12", "S12A":
+		return "小爱初代"
+	default:
+		if m != "" {
+			return m
+		}
+		return "小爱音箱"
+	}
+}
 
 type appRuntime struct {
 	mu                 sync.RWMutex
@@ -20,6 +55,8 @@ type appRuntime struct {
 	musicStore         *MusicStore
 	pwaServer          *pwaServer
 	lastConnectionHost string
+	speakerInfo        ConnectedSpeakerInfo
+	speakerQueryName   string
 }
 
 func newAppRuntime(configPath string, cfg *AppConfig, speaker *Speaker, engine *Engine) *appRuntime {
@@ -30,6 +67,51 @@ func newAppRuntime(configPath string, cfg *AppConfig, speaker *Speaker, engine *
 		engine:        engine,
 		requestLogger: NewRequestLogger(cfg.RequestLog),
 	}
+}
+
+func (a *appRuntime) OnSpeakerConnected(remoteAddr, queryName string) {
+	a.mu.Lock()
+	a.speakerQueryName = strings.TrimSpace(queryName)
+	a.speakerInfo = ConnectedSpeakerInfo{
+		Connected:  true,
+		RemoteAddr: strings.TrimSpace(remoteAddr),
+		Name:       a.resolveSpeakerDisplayNameLocked("", a.speakerQueryName),
+	}
+	a.mu.Unlock()
+}
+
+func (a *appRuntime) UpdateSpeakerModel(model string) {
+	model = strings.TrimSpace(model)
+	a.mu.Lock()
+	if a.speakerInfo.Connected {
+		a.speakerInfo.Model = model
+		a.speakerInfo.Name = a.resolveSpeakerDisplayNameLocked(model, a.speakerQueryName)
+	}
+	a.mu.Unlock()
+}
+
+func (a *appRuntime) OnSpeakerDisconnected() {
+	a.mu.Lock()
+	a.speakerInfo.Connected = false
+	a.mu.Unlock()
+}
+
+func (a *appRuntime) resolveSpeakerDisplayNameLocked(model, queryName string) string {
+	if queryName != "" {
+		return queryName
+	}
+	if a.config != nil && strings.TrimSpace(a.config.SpeakerName) != "" {
+		return strings.TrimSpace(a.config.SpeakerName)
+	}
+	return friendlySpeakerModelName(model)
+}
+
+func (a *appRuntime) ConnectedSpeaker() ConnectedSpeakerInfo {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	info := a.speakerInfo
+	info.Name = a.resolveSpeakerDisplayNameLocked(info.Model, a.speakerQueryName)
+	return info
 }
 
 func (a *appRuntime) RequestLogger() *RequestLogger {

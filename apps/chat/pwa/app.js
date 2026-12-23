@@ -173,6 +173,7 @@
     loadNetEaseBinding();
     loadDiscover(state.discoverCat);
     loadPlaylists();
+    loadSpeakerStatus();
   }
 
   function esc(s) {
@@ -717,17 +718,71 @@
   }
   $('btn-refresh-history').onclick = () => loadHistory(true);
 
-  // --- Speaker Remote ---
+  // --- Speaker Remote & Voice History ---
   async function loadSpeakerStatus() {
     try {
       const s = await api('/api/v1/speaker/status');
+      const dev = s.device || {};
+      const devName = dev.name || '小爱';
+      $('tab-speaker-label').textContent = dev.connected ? devName : `${devName}(离线)`;
+      const statusDot = dev.connected ? '🟢 在线' : '⚪ 离线';
+      const modelTag = dev.model ? ` (${dev.model})` : '';
+      $('speaker-device-title').textContent = `${devName}${modelTag} · ${statusDot}`;
       const map = { idle: '空闲', playing: '正在播放', paused: '已暂停' };
-      const cur = s.current ? `${s.current.name} - ${s.current.singer || ''}` : '无正在播放的歌曲';
+      const tr = s.track || s.current;
+      const cur = tr && tr.name ? `${tr.name}${tr.singer ? ' - ' + tr.singer : ''}` : '无正在播放的歌曲';
       $('speaker-now').textContent = `[${map[s.state] || s.state}] ${cur}`;
     } catch (e) {
       $('speaker-now').textContent = e.message;
     }
   }
+
+  async function loadSpeakerHistory() {
+    const scopeEl = $('speaker-history-scope');
+    const box = $('speaker-history-list');
+    box.innerHTML = '<div class="card muted small">加载语音历史...</div>';
+    try {
+      const d = await api('/api/v1/speaker/history?limit=80');
+      if (d.scope === 'all') {
+        scopeEl.textContent = '管理员视图：显示全部小爱语音历史（含声纹标注）';
+      } else if (d.scope === 'voiceprint') {
+        scopeEl.textContent = `仅显示声纹「${d.voiceprint_name || '已绑定'}」的小爱语音历史`;
+      } else {
+        scopeEl.textContent = d.hint || '未绑定声纹';
+      }
+      const items = d.items || [];
+      box.innerHTML = '';
+      if (!items.length) {
+        box.innerHTML = `<div class="card muted small">${esc(d.hint || '暂无小爱语音记录')}</div>`;
+        return;
+      }
+      const routeMap = {
+        music: '🎵 音乐',
+        chat_ai: '🤖 AI',
+        interrupt: '⏹ 打断',
+        native_xiaoai: '🔊 原生小爱',
+      };
+      items.forEach((it) => {
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        const ts = (it.ts || '').slice(5, 16).replace('T', ' ');
+        const routeLabel = routeMap[it.route] || it.route || '';
+        const vpHtml = it.speaker_name
+          ? `<span class="vp-badge">🎙 ${esc(it.speaker_name)}</span>`
+          : (d.scope === 'all' ? '<span class="vp-badge muted-badge">未识别声纹</span>' : '');
+        row.innerHTML = `
+          <div class="track-meta">
+            <div class="track-name">${esc(it.text)}</div>
+            <div class="track-sub">${vpHtml} <span class="badge">${esc(routeLabel)}</span> · ${esc(ts)}</div>
+          </div>
+        `;
+        box.appendChild(row);
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="card error-text">${esc(e.message)}</div>`;
+    }
+  }
+  $('btn-refresh-speaker-history').onclick = loadSpeakerHistory;
   document.querySelectorAll('[data-ctl]').forEach((btn) => {
     btn.onclick = async () => {
       try {
@@ -965,7 +1020,10 @@
       $(`tab-${btn.dataset.tab}`).classList.remove('hidden');
       if (btn.dataset.tab === 'playlists') loadPlaylists();
       if (btn.dataset.tab === 'history') loadHistory();
-      if (btn.dataset.tab === 'speaker') loadSpeakerStatus();
+      if (btn.dataset.tab === 'speaker') {
+        loadSpeakerStatus();
+        loadSpeakerHistory();
+      }
     };
   });
 
