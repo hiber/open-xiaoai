@@ -114,9 +114,9 @@ func TestMusicStoreMultiUserAndNetEaseSync(t *testing.T) {
 	if err != nil || isNew2 || againUser.ID != newUser.ID || againBind.WYCookie != "MUSIC_U=tok2" {
 		t.Fatalf("CreateOrUpdateNetEaseUser second: err=%v isNew=%v u=%+v b=%+v", err, isNew2, againUser, againBind)
 	}
-	// Self-service profile & voiceprint update
-	updated, err := store.UpdateUserProfile(newUser.ID, "妈妈", "妈妈声纹")
-	if err != nil || updated.DisplayName != "妈妈" || updated.VoiceprintName != "妈妈声纹" {
+	// Self-service profile & voiceprint update (including Child Mode)
+	updated, err := store.UpdateUserProfile(newUser.ID, "妈妈", "妈妈声纹", true)
+	if err != nil || updated.DisplayName != "妈妈" || updated.VoiceprintName != "妈妈声纹" || !updated.IsChild {
 		t.Fatalf("UpdateUserProfile: err=%v u=%+v", err, updated)
 	}
 	vpResolved, err := store.ResolveVoiceprintUser("", "妈妈声纹")

@@ -45,8 +45,6 @@ func startServer(ctx context.Context, app *appRuntime) error {
 
 	mux := http.NewServeMux()
 	admin := newAdminServer(app)
-	mux.HandleFunc("/admin", withAdminPageAuth(app, admin.handlePage))
-	mux.HandleFunc("/admin/", withAdminPageAuth(app, admin.handlePage))
 	mux.HandleFunc("/admin/api/config", withAdminAPIAuth(app, admin.handleConfig))
 	mux.HandleFunc("/admin/api/tts", withAdminAPIAuth(app, admin.handleTTS))
 	if pwa := app.PWAServer(); pwa != nil {
@@ -95,17 +93,6 @@ func checkAdminRequest(app *appRuntime, r *http.Request) (authorized bool, logge
 		}
 	}
 	return false, false
-}
-
-func withAdminPageAuth(app *appRuntime, next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ok, _ := checkAdminRequest(app, r)
-		if !ok {
-			http.Redirect(w, r, "/", http.StatusFound)
-			return
-		}
-		next(w, r)
-	}
 }
 
 func withAdminAPIAuth(app *appRuntime, next http.HandlerFunc) http.HandlerFunc {

@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=7" />
+  <link rel="stylesheet" href="/style.css?v=8" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -19,29 +19,18 @@
       <img src="/icon.svg" class="login-logo" alt="logo" />
       <h1>小爱家庭音乐</h1>
       <p class="muted">与小爱音箱声纹共享歌单、收藏与历史</p>
-      <div class="login-tabs">
-        <button type="button" id="login-tab-wy" class="btn small primary full">网易云扫码</button>
-        <button type="button" id="login-tab-cookie" class="btn small full">Cookie登录</button>
-        <button type="button" id="login-tab-pwd" class="btn small full">账号密码</button>
-      </div>
-      <div id="login-invite-wrap" class="hidden" style="margin-bottom:10px;text-align:left">
-        <input id="login-invite-code" type="text" placeholder="首次初始化账户需填家庭邀请码（已绑定可留空）" autocomplete="off" />
-      </div>
+      <form id="login-code-form" style="margin-bottom:10px">
+        <input id="login-code-input" type="password" placeholder="家庭邀请码（首次扫码必填）" autocomplete="off" />
+      </form>
       <div id="login-wy-pane" class="qr-box">
         <img id="login-wy-qr-img" class="qr-img" src="" alt="网易云登录二维码" />
         <div id="login-wy-qr-status" class="small" style="margin:10px 0">正在生成二维码...</div>
-        <p class="muted small">使用网易云音乐 App 扫一扫；若遇网易云风控拦截可切到「Cookie登录」</p>
+        <p class="muted small">使用网易云音乐 App 扫一扫登录</p>
         <button type="button" id="btn-refresh-login-qr" class="btn small">刷新二维码</button>
       </div>
-      <form id="login-cookie-form" class="hidden">
-        <input id="login-wy-cookie" type="password" placeholder="粘贴网易云 MUSIC_U 值或完整 Cookie" autocomplete="off" required />
-        <p class="muted small" style="text-align:left;margin:-4px 0 10px">在浏览器登录 music.163.com → 复制 Cookie 中的 MUSIC_U 即可免风控登录</p>
-        <button type="submit" class="btn primary full">Cookie 登录 / 初始化账户</button>
-      </form>
-      <form id="login-form" class="hidden">
-        <input id="login-user" type="text" placeholder="用户名" autocomplete="username" required />
-        <input id="login-pass" type="password" placeholder="密码" autocomplete="current-password" required />
-        <button type="submit" class="btn primary full">登录</button>
+      <form id="login-cookie-form" class="hidden" style="margin-top:12px">
+        <input id="login-wy-cookie" type="password" placeholder="备用：粘贴网易云 MUSIC_U Cookie 登录" autocomplete="off" required />
+        <button type="submit" class="btn primary full">Cookie 登录</button>
       </form>
       <p id="login-error" class="error-text"></p>
     </div>
@@ -65,7 +54,7 @@
       <!-- 发现 / 搜索页 -->
       <section id="tab-discover" class="tab-panel">
         <form id="search-form" class="search-bar">
-          <input id="search-input" type="search" placeholder="搜索歌名、歌手（本地 + 在线）..." />
+          <input id="search-input" type="search" placeholder="搜索歌名、歌手、歌单或儿童故事..." />
           <button type="submit" class="btn primary">搜索</button>
         </form>
 
@@ -77,17 +66,27 @@
             </div>
             <span>›</span>
           </div>
-          <div class="section-head">
-            <h2>官方榜单</h2>
-            <span class="muted small">点击查看并整表播放</span>
+          <div id="discover-charts-wrap">
+            <div class="section-head">
+              <h2>官方榜单</h2>
+              <span class="muted small">点击查看并整表播放</span>
+            </div>
+            <div id="discover-charts" class="h-scroll"></div>
           </div>
-          <div id="discover-charts" class="h-scroll"></div>
 
           <div class="section-head" style="margin-top:16px">
-            <h2>精选歌单</h2>
+            <h2 id="discover-featured-title">精选歌单</h2>
           </div>
           <div id="discover-cats" class="cat-pills"></div>
           <div id="discover-featured" class="grid-cards"></div>
+
+          <div id="discover-stories-wrap" class="hidden" style="margin-top:18px">
+            <div class="section-head">
+              <h2>📖 儿童故事与启蒙</h2>
+              <span class="muted small">睡前故事 · 绘本童话 · 启蒙</span>
+            </div>
+            <div id="discover-stories" class="grid-cards"></div>
+          </div>
         </div>
 
         <div id="discover-detail" class="hidden"></div>
@@ -236,6 +235,10 @@
         <input id="profile-display-name" type="text" placeholder="例如：爸爸 / 妈妈" required />
         <label class="muted small">小爱声纹昵称（可选，用于语音收藏与播放日推）</label>
         <input id="profile-voiceprint-name" type="text" placeholder="填写与小爱音箱一致的声纹昵称" />
+        <label class="check-row">
+          <input id="profile-is-child" type="checkbox" />
+          <span>🧸 开启儿童模式（发现页优先推荐儿歌与儿童故事）</span>
+        </label>
         <button type="submit" class="btn primary full">保存设置</button>
       </form>
     </div>
@@ -289,6 +292,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

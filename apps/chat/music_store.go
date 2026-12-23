@@ -90,6 +90,7 @@ type HubUser struct {
 	Username       string `json:"username"`
 	DisplayName    string `json:"display_name"`
 	Role           string `json:"role"` // "admin" | "user"
+	IsChild        bool   `json:"is_child"`
 	VoiceprintID   string `json:"voiceprint_id,omitempty"`
 	VoiceprintName string `json:"voiceprint_name,omitempty"`
 }
@@ -185,6 +186,7 @@ func initMusicStoreSchema(db *sql.DB) error {
 			password_hash TEXT NOT NULL,
 			display_name TEXT NOT NULL,
 			role TEXT NOT NULL DEFAULT 'user',
+			is_child INTEGER NOT NULL DEFAULT 0,
 			voiceprint_id TEXT NOT NULL DEFAULT '',
 			voiceprint_name TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
@@ -253,8 +255,9 @@ func initMusicStoreSchema(db *sql.DB) error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// 兼容旧库迁移：为 users 表补加 role 列（已存在时静默忽略）
+	// 兼容旧库迁移：为 users 表补加 role / is_child 列（已存在时静默忽略）
 	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`)
+	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN is_child INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`UPDATE users SET role = 'admin' WHERE username = 'admin' AND (role = '' OR role IS NULL)`)
 	return nil
 }
@@ -333,17 +336,26 @@ func (s *MusicStore) SyncConfigUsers(users []PWAUserConfig) error {
 	return nil
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func (s *MusicStore) Authenticate(username, password string) (*HubUser, error) {
 	uname := strings.TrimSpace(username)
 	var u HubUser
 	var pwHash string
+	var isChild int
 	err := s.db.QueryRow(`
-		SELECT id, username, password_hash, display_name, role, voiceprint_id, voiceprint_name
+		SELECT id, username, password_hash, display_name, role, is_child, voiceprint_id, voiceprint_name
 		FROM users WHERE username = ?
-	`, uname).Scan(&u.ID, &u.Username, &pwHash, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+	`, uname).Scan(&u.ID, &u.Username, &pwHash, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil || pwHash == "" {
 		return nil, errors.New("用户名或密码错误")
 	}
+	u.IsChild = isChild != 0
 	expected := hashPassword(uname, password)
 	if subtle.ConstantTimeCompare([]byte(pwHash), []byte(expected)) != 1 {
 		return nil, errors.New("用户名或密码错误")
@@ -373,13 +385,15 @@ func (s *MusicStore) ChangePassword(userID int64, oldPassword, newPassword strin
 
 func (s *MusicStore) GetUserByID(id int64) (*HubUser, error) {
 	var u HubUser
+	var isChild int
 	err := s.db.QueryRow(`
-		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+		SELECT id, username, display_name, role, is_child, voiceprint_id, voiceprint_name
 		FROM users WHERE id = ?
-	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+	`, id).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil {
 		return nil, err
 	}
+	u.IsChild = isChild != 0
 	return &u, nil
 }
 
@@ -388,45 +402,50 @@ func (s *MusicStore) ResolveVoiceprintUser(vpID, vpName string) (*HubUser, error
 	vpID = strings.TrimSpace(vpID)
 	vpName = strings.TrimSpace(vpName)
 	var u HubUser
+	var isChild int
 	if vpID != "" {
 		err := s.db.QueryRow(`
-			SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+			SELECT id, username, display_name, role, is_child, voiceprint_id, voiceprint_name
 			FROM users WHERE voiceprint_id = ? LIMIT 1
-		`, vpID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+		`, vpID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 		if err == nil {
+			u.IsChild = isChild != 0
 			return &u, nil
 		}
 	}
 	if vpName != "" {
 		err := s.db.QueryRow(`
-			SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+			SELECT id, username, display_name, role, is_child, voiceprint_id, voiceprint_name
 			FROM users WHERE voiceprint_name = ? OR display_name = ? LIMIT 1
-		`, vpName, vpName).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+		`, vpName, vpName).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 		if err == nil {
+			u.IsChild = isChild != 0
 			return &u, nil
 		}
 	}
 	// 无声纹 / 未命中任何成员：优先回退到 admin（其绑定的网易云作为非声纹公共持久层）
 	err := s.db.QueryRow(`
-		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+		SELECT id, username, display_name, role, is_child, voiceprint_id, voiceprint_name
 		FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1
-	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 	if err == nil {
+		u.IsChild = isChild != 0
 		return &u, nil
 	}
 	err = s.db.QueryRow(`
-		SELECT id, username, display_name, role, voiceprint_id, voiceprint_name
+		SELECT id, username, display_name, role, is_child, voiceprint_id, voiceprint_name
 		FROM users ORDER BY id ASC LIMIT 1
-	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName)
+	`).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName)
 	if err != nil {
 		return nil, err
 	}
+	u.IsChild = isChild != 0
 	return &u, nil
 }
 
 func (s *MusicStore) ListUsersWithBindings() ([]AdminUserItem, error) {
 	rows, err := s.db.Query(`
-		SELECT u.id, u.username, u.display_name, u.role, u.voiceprint_id, u.voiceprint_name,
+		SELECT u.id, u.username, u.display_name, u.role, u.is_child, u.voiceprint_id, u.voiceprint_name,
 		       COALESCE(b.wy_uid, ''), COALESCE(b.wy_nickname, ''), COALESCE(b.wy_avatar, '')
 		FROM users u
 		LEFT JOIN user_netease_bindings b ON b.user_id = u.id
@@ -439,18 +458,20 @@ func (s *MusicStore) ListUsersWithBindings() ([]AdminUserItem, error) {
 	out := make([]AdminUserItem, 0)
 	for rows.Next() {
 		var it AdminUserItem
+		var isChild int
 		if err := rows.Scan(
-			&it.ID, &it.Username, &it.DisplayName, &it.Role, &it.VoiceprintID, &it.VoiceprintName,
+			&it.ID, &it.Username, &it.DisplayName, &it.Role, &isChild, &it.VoiceprintID, &it.VoiceprintName,
 			&it.WYUID, &it.WYNickname, &it.WYAvatar,
 		); err != nil {
 			return nil, err
 		}
+		it.IsChild = isChild != 0
 		out = append(out, it)
 	}
 	return out, rows.Err()
 }
 
-func (s *MusicStore) UpdateUserByAdmin(userID int64, displayName, voiceprintName, role string) (*HubUser, error) {
+func (s *MusicStore) UpdateUserByAdmin(userID int64, displayName, voiceprintName, role string, isChild bool) (*HubUser, error) {
 	displayName = strings.TrimSpace(displayName)
 	voiceprintName = strings.TrimSpace(voiceprintName)
 	role = strings.TrimSpace(role)
@@ -461,8 +482,8 @@ func (s *MusicStore) UpdateUserByAdmin(userID int64, displayName, voiceprintName
 		role = "user"
 	}
 	if _, err := s.db.Exec(`
-		UPDATE users SET display_name = ?, voiceprint_name = ?, role = ? WHERE id = ?
-	`, displayName, voiceprintName, role, userID); err != nil {
+		UPDATE users SET display_name = ?, voiceprint_name = ?, role = ?, is_child = ? WHERE id = ?
+	`, displayName, voiceprintName, role, boolToInt(isChild), userID); err != nil {
 		return nil, err
 	}
 	return s.GetUserByID(userID)
@@ -893,19 +914,21 @@ func (s *MusicStore) GetUserByNetEaseUID(wyUID string) (*HubUser, *NetEaseBindin
 	}
 	var u HubUser
 	var b NetEaseBinding
+	var isChild int
 	err := s.db.QueryRow(`
-		SELECT u.id, u.username, u.display_name, u.role, u.voiceprint_id, u.voiceprint_name,
+		SELECT u.id, u.username, u.display_name, u.role, u.is_child, u.voiceprint_id, u.voiceprint_name,
 		       b.user_id, b.wy_uid, b.wy_nickname, b.wy_avatar, b.wy_cookie, b.updated_at
 		FROM user_netease_bindings b
 		JOIN users u ON u.id = b.user_id
 		WHERE b.wy_uid = ?
 	`, wyUID).Scan(
-		&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.VoiceprintID, &u.VoiceprintName,
+		&u.ID, &u.Username, &u.DisplayName, &u.Role, &isChild, &u.VoiceprintID, &u.VoiceprintName,
 		&b.UserID, &b.WYUID, &b.WYNickname, &b.WYAvatar, &b.WYCookie, &b.UpdatedAt,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
+	u.IsChild = isChild != 0
 	return &u, &b, nil
 }
 
@@ -994,15 +1017,15 @@ func (s *MusicStore) CreateOrUpdateNetEaseUser(wyUID, wyNickname, wyAvatar, wyCo
 	return u, b, true, nil
 }
 
-func (s *MusicStore) UpdateUserProfile(userID int64, displayName, voiceprintName string) (*HubUser, error) {
+func (s *MusicStore) UpdateUserProfile(userID int64, displayName, voiceprintName string, isChild bool) (*HubUser, error) {
 	displayName = strings.TrimSpace(displayName)
 	voiceprintName = strings.TrimSpace(voiceprintName)
 	if displayName == "" {
 		return nil, errors.New("显示名称不能为空")
 	}
 	if _, err := s.db.Exec(`
-		UPDATE users SET display_name = ?, voiceprint_name = ? WHERE id = ?
-	`, displayName, voiceprintName, userID); err != nil {
+		UPDATE users SET display_name = ?, voiceprint_name = ?, is_child = ? WHERE id = ?
+	`, displayName, voiceprintName, boolToInt(isChild), userID); err != nil {
 		return nil, err
 	}
 	return s.GetUserByID(userID)

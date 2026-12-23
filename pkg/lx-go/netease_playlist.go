@@ -382,6 +382,58 @@ func FetchWYFeaturedPlaylists(ctx context.Context, cat string, limit int) ([]WYD
 	return out, nil
 }
 
+// SearchWYPlaylists 通过网易云公开云搜索接口按关键词搜索歌单（type=1000）。
+func SearchWYPlaylists(ctx context.Context, keyword string, limit int) ([]WYDiscoverItem, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 30 {
+		limit = 12
+	}
+	u := fmt.Sprintf(
+		"https://music.163.com/api/cloudsearch/pc?s=%s&type=1000&limit=%d&offset=0",
+		url.QueryEscape(keyword),
+		limit,
+	)
+	var resp struct {
+		Code   int `json:"code"`
+		Result struct {
+			Playlists []struct {
+				ID          int64  `json:"id"`
+				Name        string `json:"name"`
+				CoverImgURL string `json:"coverImgUrl"`
+				PlayCount   int64  `json:"playCount"`
+				TrackCount  int    `json:"trackCount"`
+				Creator     struct {
+					Nickname string `json:"nickname"`
+				} `json:"creator"`
+			} `json:"playlists"`
+		} `json:"result"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return nil, fmt.Errorf("搜索网易云歌单失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("搜索网易云歌单返回异常: %d", resp.Code)
+	}
+	out := make([]WYDiscoverItem, 0, len(resp.Result.Playlists))
+	for _, x := range resp.Result.Playlists {
+		if x.ID == 0 || strings.TrimSpace(x.Name) == "" {
+			continue
+		}
+		out = append(out, WYDiscoverItem{
+			ID:         strconv.FormatInt(x.ID, 10),
+			Name:       strings.TrimSpace(x.Name),
+			CoverURL:   normalizeWYCover(x.CoverImgURL),
+			Subtitle:   strings.TrimSpace(x.Creator.Nickname),
+			PlayCount:  x.PlayCount,
+			TrackCount: x.TrackCount,
+		})
+	}
+	return out, nil
+}
+
 func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {
 	if len(ids) == 0 {
 		return nil, nil

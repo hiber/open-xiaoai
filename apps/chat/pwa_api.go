@@ -434,12 +434,17 @@ func (p *pwaServer) handleMe(w http.ResponseWriter, r *http.Request, u *HubUser)
 		var req struct {
 			DisplayName    string `json:"display_name"`
 			VoiceprintName string `json:"voiceprint_name"`
+			IsChild        *bool  `json:"is_child"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writePWAError(w, http.StatusBadRequest, "参数错误")
 			return
 		}
-		updated, err := p.store.UpdateUserProfile(u.ID, req.DisplayName, req.VoiceprintName)
+		isChild := u.IsChild
+		if req.IsChild != nil {
+			isChild = *req.IsChild
+		}
+		updated, err := p.store.UpdateUserProfile(u.ID, req.DisplayName, req.VoiceprintName, isChild)
 		if err != nil {
 			writePWAError(w, http.StatusBadRequest, err.Error())
 			return
@@ -498,12 +503,13 @@ func (p *pwaServer) handleAdminUserSub(w http.ResponseWriter, r *http.Request, _
 		DisplayName    string `json:"display_name"`
 		VoiceprintName string `json:"voiceprint_name"`
 		Role           string `json:"role"`
+		IsChild        bool   `json:"is_child"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writePWAError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	updated, err := p.store.UpdateUserByAdmin(uid, req.DisplayName, req.VoiceprintName, req.Role)
+	updated, err := p.store.UpdateUserByAdmin(uid, req.DisplayName, req.VoiceprintName, req.Role, req.IsChild)
 	if err != nil {
 		writePWAError(w, http.StatusBadRequest, err.Error())
 		return
@@ -639,14 +645,19 @@ func (p *pwaServer) setDiscoverCache(key string, data any) {
 	}
 }
 
-func (p *pwaServer) handleDiscover(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+func (p *pwaServer) handleDiscover(w http.ResponseWriter, r *http.Request, u *HubUser) {
 	if r.Method != http.MethodGet {
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
+	isChild := u.IsChild || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "child")
 	cat := strings.TrimSpace(r.URL.Query().Get("cat"))
 	if cat == "" {
 		cat = "全部"
+	}
+	if isChild {
+		p.handleChildDiscover(w, r, cat)
+		return
 	}
 	cacheKey := "discover:" + cat
 	if cached, ok := p.getDiscoverCache(cacheKey); ok {
@@ -686,12 +697,101 @@ func (p *pwaServer) handleDiscover(w http.ResponseWriter, r *http.Request, _ *Hu
 		featured = []lxgo.WYDiscoverItem{}
 	}
 	payload := map[string]any{
-		"cat":        cat,
-		"categories": []string{"全部", "华语", "粤语", "欧美", "轻音乐", "民谣", "儿歌"},
-		"charts":     charts,
-		"featured":   featured,
+		"is_child":     false,
+		"cat":          cat,
+		"categories":   []string{"全部", "华语", "粤语", "欧美", "轻音乐", "民谣", "儿歌"},
+		"charts":       charts,
+		"featured":     featured,
+		"kids_stories": []lxgo.WYDiscoverItem{},
 	}
 	if len(charts) > 0 || len(featured) > 0 {
+		p.setDiscoverCache(cacheKey, payload)
+	}
+	writePWAJSON(w, http.StatusOK, payload)
+}
+
+func (p *pwaServer) handleChildDiscover(w http.ResponseWriter, r *http.Request, cat string) {
+	childCats := []string{"全部", "儿歌", "睡前故事", "绘本童话", "英文启蒙", "古诗国学", "轻音乐"}
+	valid := false
+	for _, c := range childCats {
+		if c == cat {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		cat = "全部"
+	}
+	cacheKey := "discover_child:" + cat
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+
+	musicQuery := "经典儿歌 宝宝儿歌"
+	storyQuery := "儿童睡前故事大全"
+	switch cat {
+	case "儿歌":
+		musicQuery = "经典儿歌大全"
+		storyQuery = "宝宝儿歌 律动早教"
+	case "睡前故事":
+		musicQuery = "宝宝哄睡摇篮曲"
+		storyQuery = "儿童睡前故事 睡眠故事"
+	case "绘本童话":
+		musicQuery = "童话配乐 儿童音乐"
+		storyQuery = "幼儿绘本故事 格林安徒生童话"
+	case "英文启蒙":
+		musicQuery = "英文儿歌 磨耳朵"
+		storyQuery = "儿童英文绘本故事 启蒙"
+	case "古诗国学":
+		musicQuery = "儿童古诗儿歌 唱古诗"
+		storyQuery = "儿童国学故事 成语故事"
+	case "轻音乐":
+		musicQuery = "宝宝哄睡轻音乐 胎教"
+		storyQuery = "睡前轻音乐 晚安故事"
+	}
+
+	var (
+		kidsMusic   []lxgo.WYDiscoverItem
+		kidsStories []lxgo.WYDiscoverItem
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if cat == "全部" {
+			if res, err := lxgo.FetchWYFeaturedPlaylists(r.Context(), "儿童", 12); err == nil && len(res) > 0 {
+				kidsMusic = res
+				return
+			}
+		}
+		if res, err := lxgo.SearchWYPlaylists(r.Context(), musicQuery, 12); err == nil {
+			kidsMusic = res
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if res, err := lxgo.SearchWYPlaylists(r.Context(), storyQuery, 12); err == nil {
+			kidsStories = res
+		}
+	}()
+	wg.Wait()
+
+	if kidsMusic == nil {
+		kidsMusic = []lxgo.WYDiscoverItem{}
+	}
+	if kidsStories == nil {
+		kidsStories = []lxgo.WYDiscoverItem{}
+	}
+	payload := map[string]any{
+		"is_child":     true,
+		"cat":          cat,
+		"categories":   childCats,
+		"charts":       []lxgo.WYDiscoverItem{},
+		"featured":     kidsMusic,
+		"kids_stories": kidsStories,
+	}
+	if len(kidsMusic) > 0 || len(kidsStories) > 0 {
 		p.setDiscoverCache(cacheKey, payload)
 	}
 	writePWAJSON(w, http.StatusOK, payload)
@@ -737,7 +837,11 @@ func (p *pwaServer) handleDiscoverPlaylist(w http.ResponseWriter, r *http.Reques
 func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubUser) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
-		writePWAJSON(w, http.StatusOK, map[string]any{"local": []HubTrack{}, "online": []HubTrack{}})
+		writePWAJSON(w, http.StatusOK, map[string]any{
+			"local":     []HubTrack{},
+			"online":    []HubTrack{},
+			"playlists": []lxgo.WYDiscoverItem{},
+		})
 		return
 	}
 	mod := p.app.MusicModule()
@@ -746,11 +850,37 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 		return
 	}
 	local := bridgeToHubTracks(mod.ListLocalTracks(q, 20))
-	onlineRaw, err := mod.SearchOnlineTracks(r.Context(), q, 20)
-	online := bridgeToHubTracks(onlineRaw)
-	resp := map[string]any{"local": local, "online": online}
-	if err != nil {
-		resp["online_error"] = err.Error()
+	var (
+		online    []HubTrack
+		onlineErr error
+		playlists []lxgo.WYDiscoverItem
+		wg        sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		raw, err := mod.SearchOnlineTracks(r.Context(), q, 20)
+		online = bridgeToHubTracks(raw)
+		onlineErr = err
+	}()
+	go func() {
+		defer wg.Done()
+		if pls, err := lxgo.SearchWYPlaylists(r.Context(), q, 10); err == nil {
+			playlists = pls
+		}
+	}()
+	wg.Wait()
+
+	if playlists == nil {
+		playlists = []lxgo.WYDiscoverItem{}
+	}
+	resp := map[string]any{
+		"local":     local,
+		"online":    online,
+		"playlists": playlists,
+	}
+	if onlineErr != nil {
+		resp["online_error"] = onlineErr.Error()
 	}
 	writePWAJSON(w, http.StatusOK, resp)
 }

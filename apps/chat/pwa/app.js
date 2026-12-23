@@ -66,6 +66,10 @@
     }
   }
 
+  function showCookieFallback() {
+    $('login-cookie-form').classList.remove('hidden');
+  }
+
   async function startLoginQR() {
     stopLoginQRPoll();
     $('login-error').textContent = '';
@@ -83,7 +87,7 @@
         if (checking || !state.loginQrTimer) return;
         checking = true;
         try {
-          const inv = encodeURIComponent(($('login-invite-code').value || '').trim());
+          const inv = encodeURIComponent(($('login-code-input').value || '').trim());
           const cr = await fetch(`/api/v1/auth/netease/qr/check?key=${encodeURIComponent(key)}&invite_code=${inv}&_t=${Date.now()}`, {
             credentials: 'same-origin',
             cache: 'no-store',
@@ -93,6 +97,7 @@
             stopLoginQRPoll();
             $('login-wy-qr-status').textContent = '❌ ' + (c.error || '登录失败');
             $('login-error').textContent = c.error || '登录失败';
+            showCookieFallback();
             return;
           }
           if (c.code === 800) {
@@ -113,9 +118,11 @@
             const msg = c.message || `网易云返回异常状态 (code=${c.code})`;
             $('login-wy-qr-status').textContent = '⚠️ ' + msg;
             $('login-error').textContent = msg;
+            showCookieFallback();
           }
         } catch (err) {
           $('login-wy-qr-status').textContent = '检查状态失败: ' + err.message;
+          showCookieFallback();
         } finally {
           checking = false;
         }
@@ -126,42 +133,28 @@
       };
     } catch (e) {
       $('login-wy-qr-status').textContent = '生成失败: ' + e.message;
+      showCookieFallback();
     }
-  }
-
-  function switchLoginMode(mode) {
-    state.loginMode = mode;
-    $('login-error').textContent = '';
-    const isWY = mode === 'wy';
-    const isCookie = mode === 'cookie';
-    const isPwd = mode === 'pwd';
-    $('login-tab-wy').classList.toggle('primary', isWY);
-    $('login-tab-cookie').classList.toggle('primary', isCookie);
-    $('login-tab-pwd').classList.toggle('primary', isPwd);
-    $('login-wy-pane').classList.toggle('hidden', !isWY);
-    $('login-cookie-form').classList.toggle('hidden', !isCookie);
-    $('login-form').classList.toggle('hidden', !isPwd);
-    $('login-invite-wrap').classList.toggle('hidden', !state.authConfig.invite_code_required || isPwd);
-    if (isWY) startLoginQR();
-    else stopLoginQRPoll();
   }
 
   async function showLogin() {
     $('app-screen').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
+    $('login-cookie-form').classList.add('hidden');
+    $('login-error').textContent = '';
     try {
       const res = await fetch('/api/v1/auth/config', { credentials: 'same-origin' });
       if (res.ok) state.authConfig = await res.json();
     } catch (_) {}
-    $('login-invite-wrap').classList.toggle('hidden', !state.authConfig.invite_code_required);
-    switchLoginMode(state.loginMode || 'wy');
+    startLoginQR();
   }
 
   function renderUserBadge() {
     if (!state.user) return;
     const roleTag = state.user.role === 'admin' ? '[管理员] ' : '';
+    const childTag = state.user.is_child ? '🧸 ' : '';
     const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : ' · 点此设声纹';
-    $('user-badge').textContent = `${roleTag}${state.user.display_name} (${state.user.username})${vp}`;
+    $('user-badge').textContent = `${childTag}${roleTag}${state.user.display_name} (${state.user.username})${vp}`;
     $('btn-open-admin').classList.toggle('hidden', state.user.role !== 'admin');
   }
 
@@ -338,7 +331,11 @@
         catsEl.appendChild(b);
       });
 
-      // Charts
+      // Charts vs Child Mode
+      const isChild = !!d.is_child;
+      $('discover-charts-wrap').classList.toggle('hidden', isChild || !(d.charts || []).length);
+      $('discover-featured-title').textContent = isChild ? '🎵 精选儿歌与儿童音乐' : '精选歌单';
+
       chartsEl.innerHTML = '';
       (d.charts || []).forEach((item) => {
         const card = document.createElement('div');
@@ -354,7 +351,7 @@
         chartsEl.appendChild(card);
       });
 
-      // Featured
+      // Featured (or Kids Music)
       featEl.innerHTML = '';
       (d.featured || []).forEach((item) => {
         const card = document.createElement('div');
@@ -368,6 +365,26 @@
         `;
         card.onclick = () => openDiscoverPlaylist(item.id);
         featEl.appendChild(card);
+      });
+
+      // Kids Stories section (Child Mode)
+      const storiesWrap = $('discover-stories-wrap');
+      const storiesEl = $('discover-stories');
+      const stories = d.kids_stories || [];
+      storiesWrap.classList.toggle('hidden', !isChild || !stories.length);
+      storiesEl.innerHTML = '';
+      stories.forEach((item) => {
+        const card = document.createElement('div');
+        card.className = 'feat-card';
+        card.innerHTML = `
+          <div class="cover-wrap">
+            <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
+            ${item.track_count ? `<span class="cover-pill">${item.track_count}集</span>` : ''}
+          </div>
+          <div class="card-title">${esc(item.name)}</div>
+        `;
+        card.onclick = () => openDiscoverPlaylist(item.id);
+        storiesEl.appendChild(card);
       });
     } catch (e) {
       featEl.innerHTML = `<div class="card error-text">${esc(e.message)}</div>`;
@@ -450,6 +467,28 @@
       backBar.innerHTML = `<button class="btn small" id="btn-clear-search">← 返回发现</button><span class="muted small">“${esc(q)}”</span>`;
       box.appendChild(backBar);
       $('btn-clear-search').onclick = () => { $('search-input').value = ''; showDiscoverHome(); };
+
+      if (d.playlists && d.playlists.length) {
+        const hPl = document.createElement('h3');
+        hPl.textContent = `相关歌单 (${d.playlists.length})`;
+        box.appendChild(hPl);
+        const plScroll = document.createElement('div');
+        plScroll.className = 'h-scroll';
+        d.playlists.forEach((item) => {
+          const card = document.createElement('div');
+          card.className = 'chart-card';
+          card.innerHTML = `
+            <div class="cover-wrap">
+              <img src="${esc(item.cover_url)}" loading="lazy" alt="" />
+              ${item.track_count ? `<span class="cover-pill">${item.track_count}首</span>` : ''}
+            </div>
+            <div class="card-title">${esc(item.name)}</div>
+          `;
+          card.onclick = () => openDiscoverPlaylist(item.id);
+          plScroll.appendChild(card);
+        });
+        box.appendChild(plScroll);
+      }
 
       const combined = [...(d.local || []), ...(d.online || [])];
       if (combined.length) {
@@ -883,10 +922,31 @@
     };
   });
 
-  $('login-tab-wy').onclick = () => switchLoginMode('wy');
-  $('login-tab-cookie').onclick = () => switchLoginMode('cookie');
-  $('login-tab-pwd').onclick = () => switchLoginMode('pwd');
   $('btn-refresh-login-qr').onclick = startLoginQR;
+
+  // 共用输入框回车直接尝试以 admin 账户密码登录
+  $('login-code-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const val = ($('login-code-input').value || '').trim();
+    if (!val) return;
+    $('login-error').textContent = '';
+    try {
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: val }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || '管理员密码错误');
+      stopLoginQRPoll();
+      state.user = d.user;
+      $('login-code-input').value = '';
+      showApp();
+    } catch (err) {
+      $('login-error').textContent = err.message;
+    }
+  };
 
   $('login-cookie-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -898,11 +958,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cookie: $('login-wy-cookie').value.trim(),
-          invite_code: ($('login-invite-code').value || '').trim(),
+          invite_code: ($('login-code-input').value || '').trim(),
         }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || 'Cookie 登录失败');
+      stopLoginQRPoll();
       state.user = d.user;
       state.wyBinding = d.binding || null;
       toast(d.is_new_user ? '🎉 已通过网易云 Cookie 初始化账户' : '🎉 网易云 Cookie 登录成功');
@@ -916,6 +977,7 @@
     if (!state.user) return;
     $('profile-display-name').value = state.user.display_name || '';
     $('profile-voiceprint-name').value = state.user.voiceprint_name || '';
+    $('profile-is-child').checked = !!state.user.is_child;
     $('profile-modal').classList.remove('hidden');
   };
   $('btn-close-profile').onclick = () => $('profile-modal').classList.add('hidden');
@@ -927,29 +989,16 @@
         body: JSON.stringify({
           display_name: $('profile-display-name').value.trim(),
           voiceprint_name: $('profile-voiceprint-name').value.trim(),
+          is_child: $('profile-is-child').checked,
         }),
       });
       state.user = d.user;
       renderUserBadge();
       $('profile-modal').classList.add('hidden');
-      toast('个人资料已保存');
+      toast(state.user.is_child ? '已切换至儿童模式 🧸' : '个人资料已保存');
+      loadDiscover('全部');
     } catch (err) {
       toast(err.message);
-    }
-  };
-
-  $('login-form').onsubmit = async (e) => {
-    e.preventDefault();
-    $('login-error').textContent = '';
-    try {
-      const d = await api('/api/v1/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username: $('login-user').value.trim(), password: $('login-pass').value }),
-      });
-      state.user = d.user;
-      showApp();
-    } catch (err) {
-      $('login-error').textContent = err.message;
     }
   };
 
@@ -993,9 +1042,10 @@
         row.className = 'track-row';
         const wy = u.wy_uid ? `网易云: ${esc(u.wy_nickname)} (${esc(u.wy_uid)})` : '未绑定网易云';
         const badge = u.role === 'admin' ? '<span class="badge">管理员/公共</span>' : '<span class="badge">成员</span>';
+        const childBadge = u.is_child ? ' <span class="badge">🧸儿童</span>' : '';
         row.innerHTML = `
           <div class="track-meta">
-            <div class="track-name">${esc(u.display_name)} (${esc(u.username)}) ${badge}</div>
+            <div class="track-name">${esc(u.display_name)} (${esc(u.username)}) ${badge}${childBadge}</div>
             <div class="track-sub">${wy} · 声纹: ${esc(u.voiceprint_name || '未设置')}</div>
           </div>
           <div class="track-actions">
@@ -1007,10 +1057,11 @@
           if (dn === null) return;
           const vp = prompt(`修改「${u.username}」小爱声纹昵称（留空取消）：`, u.voiceprint_name || '');
           if (vp === null) return;
+          const isChild = confirm(`是否为「${u.username}」开启儿童模式？（确定=开启，取消=关闭）`);
           try {
             await api(`/api/v1/admin/users/${u.id}`, {
               method: 'PATCH',
-              body: JSON.stringify({ display_name: dn.trim(), voiceprint_name: vp.trim(), role: u.role }),
+              body: JSON.stringify({ display_name: dn.trim(), voiceprint_name: vp.trim(), role: u.role, is_child: isChild }),
             });
             toast('已更新成员信息');
             loadAdminUsers();
