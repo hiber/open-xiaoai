@@ -67,6 +67,8 @@ func (p *pwaServer) serveStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// 防止 CDN（如 Cloudflare 默认 4h 缓存 .js/.css）导致新版 index.html 与旧版 app.js/sw.js 错配
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	p.staticHandler.ServeHTTP(w, r)
 }
 
