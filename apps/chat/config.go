@@ -73,6 +73,7 @@ type AppConfig struct {
 	// 注意：只在通过 LLM 走完整流程的 AI 回复前插入；自定义回复(custom_replies)、
 	// 错误回退提示(error_message) 都不挂前缀——那些不是 AI 真正生成的内容。
 	ReplyPrefix string            `yaml:"reply_prefix"`
+	RequestLog  RequestLogConfig  `yaml:"request_log"`
 	Music       music.MusicConfig `yaml:"music"`
 }
 

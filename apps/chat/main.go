@@ -39,6 +39,9 @@ func main() {
 	if cfg.Music.Enabled {
 		log.Printf("   音乐: 已启用")
 	}
+	if cfg.RequestLog.IsEnabled() {
+		log.Printf("   请求日志: %s", cfg.RequestLog.LogFile())
+	}
 	log.Printf("   管理页: http://%s:%d/admin", cfg.Server.Host, cfg.Server.Port)
 
 	if err := startServer(ctx, app); err != nil {

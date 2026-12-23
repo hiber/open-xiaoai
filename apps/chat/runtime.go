@@ -15,16 +15,24 @@ type appRuntime struct {
 	engine             *Engine
 	speaker            *Speaker
 	musicModule        *music.Module
+	requestLogger      *RequestLogger
 	lastConnectionHost string
 }
 
 func newAppRuntime(configPath string, cfg *AppConfig, speaker *Speaker, engine *Engine) *appRuntime {
 	return &appRuntime{
-		configPath: configPath,
-		config:     cfg,
-		speaker:    speaker,
-		engine:     engine,
+		configPath:    configPath,
+		config:        cfg,
+		speaker:       speaker,
+		engine:        engine,
+		requestLogger: NewRequestLogger(cfg.RequestLog),
 	}
+}
+
+func (a *appRuntime) RequestLogger() *RequestLogger {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.requestLogger
 }
 
 func (a *appRuntime) Config() *AppConfig {
@@ -113,6 +121,9 @@ func (a *appRuntime) ApplyConfig(cfg *AppConfig) (adminApplyResult, error) {
 	a.config = cfg
 	a.musicModule = newMusic
 	a.engine.UpdateConfig(cfg)
+	if a.requestLogger != nil {
+		a.requestLogger.UpdateConfig(cfg.RequestLog)
+	}
 	a.mu.Unlock()
 
 	return adminApplyResult{

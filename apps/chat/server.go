@@ -143,8 +143,12 @@ func initConnection(conn *websocket.Conn, r *http.Request, app *appRuntime) (rep
 		//
 		// 历史 bug：之前这里有 `if musicModule.OnEvent(event) { return }` 截胡，导致 "闭嘴" 停了音乐但
 		// AI 还在源源不断输出。现已改为两者都分发。
+		musicHandled := false
 		if musicModule := app.MusicModule(); musicModule != nil {
-			musicModule.OnEvent(event)
+			musicHandled = musicModule.OnEvent(event)
+		}
+		if reqLogger := app.RequestLogger(); reqLogger != nil {
+			reqLogger.RecordEvent(event, musicHandled, app.Config())
 		}
 		app.engine.OnEvent(event)
 		return nil
