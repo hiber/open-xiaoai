@@ -78,10 +78,16 @@
       $('login-wy-qr-img').src = d.qr_img;
       $('login-wy-qr-status').textContent = '等待扫码...';
       const key = d.key;
-      state.loginQrTimer = setInterval(async () => {
+      let checking = false;
+      const pollOnce = async () => {
+        if (checking || !state.loginQrTimer) return;
+        checking = true;
         try {
           const inv = encodeURIComponent(($('login-invite-code').value || '').trim());
-          const cr = await fetch(`/api/v1/auth/netease/qr/check?key=${encodeURIComponent(key)}&invite_code=${inv}`, { credentials: 'same-origin' });
+          const cr = await fetch(`/api/v1/auth/netease/qr/check?key=${encodeURIComponent(key)}&invite_code=${inv}&_t=${Date.now()}`, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
           const c = await cr.json().catch(() => ({}));
           if (!cr.ok) {
             stopLoginQRPoll();
@@ -102,11 +108,22 @@
             state.wyBinding = c.binding || null;
             toast(c.is_new_user ? '🎉 已通过网易云初始化账户，点击顶部昵称可设置小爱声纹' : '🎉 网易云扫码登录成功');
             showApp();
+          } else {
+            stopLoginQRPoll();
+            const msg = c.message || `网易云返回异常状态 (code=${c.code})`;
+            $('login-wy-qr-status').textContent = '⚠️ ' + msg;
+            $('login-error').textContent = msg;
           }
         } catch (err) {
           $('login-wy-qr-status').textContent = '检查状态失败: ' + err.message;
+        } finally {
+          checking = false;
         }
-      }, 2000);
+      };
+      state.loginQrTimer = setInterval(pollOnce, 2000);
+      document.onvisibilitychange = () => {
+        if (!document.hidden && state.loginQrTimer) pollOnce();
+      };
     } catch (e) {
       $('login-wy-qr-status').textContent = '生成失败: ' + e.message;
     }

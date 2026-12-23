@@ -36,7 +36,7 @@ func CreateWYQRKey(ctx context.Context) (unikey string, qrURL string, err error)
 		Code   int    `json:"code"`
 		Unikey string `json:"unikey"`
 	}
-	if err := nativeDo(ctx, "POST", "https://music.163.com/api/login/qrcode/unikey", []byte("type=1"), h, &resp); err != nil {
+	if err := nativeDo(ctx, "POST", "https://music.163.com/api/login/qrcode/unikey", []byte("type=3"), h, &resp); err != nil {
 		return "", "", fmt.Errorf("申请网易云二维码失败: %w", err)
 	}
 	if resp.Code != 200 || strings.TrimSpace(resp.Unikey) == "" {
@@ -52,7 +52,7 @@ func CheckWYQRStatus(ctx context.Context, key string) (*WYQRCheckResult, error) 
 	if key == "" {
 		return nil, fmt.Errorf("缺少二维码 key")
 	}
-	form := url.Values{"type": {"1"}, "key": {key}}
+	form := url.Values{"type": {"3"}, "key": {key}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://music.163.com/api/login/qrcode/client/login", bytes.NewReader([]byte(form.Encode())))
 	if err != nil {
 		return nil, err

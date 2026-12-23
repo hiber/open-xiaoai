@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -270,6 +271,7 @@ func (p *pwaServer) handleAuthNetEaseQRCreate(w http.ResponseWriter, r *http.Req
 }
 
 func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
@@ -278,24 +280,31 @@ func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Requ
 	inviteCode := strings.TrimSpace(r.URL.Query().Get("invite_code"))
 	res, err := lxgo.CheckWYQRStatus(r.Context(), key)
 	if err != nil {
+		log.Printf("⚠️ [pwa/wy-qr] check error: %v", err)
 		writePWAError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if res.Code != 801 {
+		log.Printf("🔑 [pwa/wy-qr] key=%.8s code=%d msg=%q cookie_len=%d", key, res.Code, res.Message, len(res.Cookie))
 	}
 	if res.Code != 803 {
 		writePWAJSON(w, http.StatusOK, res)
 		return
 	}
 	if strings.TrimSpace(res.Cookie) == "" {
+		log.Printf("❌ [pwa/wy-qr] code=803 but empty cookie")
 		writePWAError(w, http.StatusBadGateway, "登录成功但未获取到 Cookie，请重试")
 		return
 	}
 	info, err := lxgo.FetchWYAccountInfo(r.Context(), res.Cookie)
 	if err != nil {
+		log.Printf("❌ [pwa/wy-qr] FetchWYAccountInfo error: %v", err)
 		writePWAError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	cfg := p.pwaConfig()
 	if !cfg.IsNetEaseUIDAllowed(info.UID) {
+		log.Printf("⛔ [pwa/wy-qr] uid=%s not in whitelist", info.UID)
 		writePWAError(w, http.StatusForbidden, "该网易云账号不在家庭白名单中")
 		return
 	}
@@ -303,19 +312,23 @@ func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Requ
 	existingUser, _, lookupErr := p.store.GetUserByNetEaseUID(info.UID)
 	if lookupErr != nil || existingUser == nil {
 		if !cfg.IsNetEaseSignupAllowed() {
+			log.Printf("⛔ [pwa/wy-qr] signup disabled for uid=%s", info.UID)
 			writePWAError(w, http.StatusForbidden, "当前未开放新用户扫码注册，请联系管理员")
 			return
 		}
 		if !cfg.CheckInviteCode(inviteCode) {
+			log.Printf("⛔ [pwa/wy-qr] invalid invite_code for new uid=%s", info.UID)
 			writePWAError(w, http.StatusForbidden, "首次扫码初始化账户需要正确的家庭邀请码")
 			return
 		}
 	}
 	u, b, isNew, err := p.store.CreateOrUpdateNetEaseUser(info.UID, info.Nickname, info.AvatarURL, res.Cookie)
 	if err != nil {
+		log.Printf("❌ [pwa/wy-qr] CreateOrUpdateNetEaseUser error: %v", err)
 		writePWAError(w, http.StatusInternalServerError, "初始化账户失败: "+err.Error())
 		return
 	}
+	log.Printf("✅ [pwa/wy-qr] login ok user=%s (id=%d) wy_uid=%s is_new=%v", u.Username, u.ID, info.UID, isNew)
 	p.setSessionCookie(w, r, u.ID)
 	msg := "登录成功"
 	if isNew {
