@@ -413,7 +413,17 @@
     }
     $('mini-toggle').textContent = '⏸';
     $('pl-toggle').textContent = '⏸';
+    highlightPlayingTracks();
     loadTrackLyricsAndCover(t);
+  }
+
+  function highlightPlayingTracks() {
+    const cur = (state.queueIndex >= 0 && state.queue[state.queueIndex]) ? state.queue[state.queueIndex] : null;
+    const curKey = cur ? (cur.track_key || (cur.source + ':' + cur.source_id + ':' + cur.name)) : '';
+    const rows = document.querySelectorAll('.track-row[data-tkey]');
+    for (let i = 0; i < rows.length; i++) {
+      rows[i].classList.toggle('playing', !!curKey && rows[i].dataset.tkey === curKey);
+    }
   }
 
   audio.addEventListener('ended', () => {
@@ -534,19 +544,25 @@
     return bar;
   }
 
-  function renderTracks(container, tracks, opts = {}) {
+  function renderTracks(container, tracks, opts) {
+    opts = opts || {};
     container.innerHTML = '';
     if (!tracks || !tracks.length) {
+      container.classList.remove('track-list');
       container.innerHTML = '<div class="card muted small">暂无歌曲</div>';
       return;
     }
+    container.classList.add('track-list');
     tracks.forEach((t, idx) => {
       const row = document.createElement('div');
       row.className = 'track-row';
+      row.dataset.tkey = t.track_key || (t.source + ':' + t.source_id + ':' + t.name);
+      const cover = normalizeCover(t.pic_url);
       row.innerHTML = `
+        <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
         <div class="track-meta">
           <div class="track-name">${esc(t.name)}</div>
-          <div class="track-sub">${esc(t.singer || '未知歌手')} ${t.album ? '· ' + esc(t.album) : ''} <span class="badge">${esc(t.source || 'lx')}</span></div>
+          <div class="track-sub">${esc(t.singer || '未知歌手')}${t.album ? ' · ' + esc(t.album) : ''} <span class="badge">${esc(t.source || 'lx')}</span></div>
         </div>
         <div class="track-actions">
           <button class="icon-btn primary" data-act="play" title="从此处播放列表">▶️</button>
@@ -554,6 +570,7 @@
           ${opts.removeFav ? '<button class="icon-btn" data-act="unfav" title="取消收藏">💔</button>' : '<button class="icon-btn" data-act="fav" title="收藏">❤️</button>'}
         </div>
       `;
+      row.querySelector('.track-cover').onclick = () => playLocalQueue(tracks, idx);
       row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
       row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
       row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
@@ -567,6 +584,7 @@
       };
       container.appendChild(row);
     });
+    highlightPlayingTracks();
   }
 
   // --- Discover (Charts + Featured Playlists) ---
@@ -822,24 +840,65 @@
     $('playlists-list').classList.remove('hidden');
     try {
       const [favRes, plRes] = await Promise.all([api('/api/v1/favorites'), api('/api/v1/playlists')]);
+      const favTracks = favRes.tracks || [];
       state.playlists = plRes.playlists || [];
       const box = $('playlists-list');
       box.innerHTML = '';
 
+      const favCover = (favTracks.length && favTracks[0].pic_url) ? normalizeCover(favTracks[0].pic_url) : '/icon.svg';
       const favCard = document.createElement('div');
-      favCard.className = 'pl-card';
-      favCard.innerHTML = `<div><strong>❤️ 我的收藏</strong><div class="muted small">${(favRes.tracks || []).length} 首 · 与小爱声纹同步</div></div><span>›</span>`;
+      favCard.className = 'fav-hero-card';
+      favCard.innerHTML = `
+        <div class="fav-hero-left">
+          <img class="fav-hero-cover" src="${esc(favCover)}" alt="" />
+          <div style="min-width:0">
+            <div class="fav-hero-title">❤️ 我的收藏</div>
+            <div class="muted small">${favTracks.length} 首 · 与网易云和小爱声纹同步</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+          ${favTracks.length ? '<button type="button" class="icon-btn primary" id="btn-quick-play-fav" title="播放我的收藏">▶️</button>' : ''}
+          <span>›</span>
+        </div>
+      `;
       favCard.onclick = () => openFavorites();
       box.appendChild(favCard);
+      const qFavBtn = $('btn-quick-play-fav');
+      if (qFavBtn) {
+        qFavBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          playLocalQueue(favTracks, 0);
+        };
+      }
 
+      if (!state.playlists.length) {
+        const empty = document.createElement('div');
+        empty.className = 'card muted small';
+        empty.textContent = '暂无歌单，点右上角「+ 新建歌单」或「🔄 同步网易云」';
+        box.appendChild(empty);
+        return;
+      }
+
+      const grid = document.createElement('div');
+      grid.className = 'grid-cards';
       state.playlists.forEach((p) => {
         const card = document.createElement('div');
-        card.className = 'pl-card';
-        const tag = p.source_type === 'wy' ? '<span class="badge">网易云</span>' : '';
-        card.innerHTML = `<div><strong>${esc(p.name)}</strong>${tag}<div class="muted small">${p.track_count} 首 · 说“播放歌单${esc(p.name)}”</div></div><span>›</span>`;
+        card.className = 'feat-card';
+        const cover = normalizeCover(p.cover_url);
+        const topTag = p.source_type === 'wy' ? '<span class="cover-badge-tl">网易云</span>' : '';
+        const countPill = p.track_count ? `<span class="cover-pill">${p.track_count}首</span>` : '';
+        card.innerHTML = `
+          <div class="cover-wrap">
+            <img src="${esc(cover)}" loading="lazy" alt="" />
+            ${topTag}
+            ${countPill}
+          </div>
+          <div class="card-title">${esc(p.name)}</div>
+        `;
         card.onclick = () => openPlaylistDetail(p.id);
-        box.appendChild(card);
+        grid.appendChild(card);
       });
+      box.appendChild(grid);
     } catch (e) {
       toast(e.message);
     }
@@ -853,10 +912,18 @@
     try {
       const d = await api('/api/v1/favorites');
       const tracks = d.tracks || [];
+      const cover = (tracks.length && tracks[0].pic_url) ? normalizeCover(tracks[0].pic_url) : '/icon.svg';
       detail.innerHTML = `
         <div class="section-head">
           <button class="btn small" id="btn-back-pl">← 返回</button>
-          <h3>❤️ 我的收藏 (${tracks.length})</h3>
+          <span class="muted small">共 ${tracks.length} 首</span>
+        </div>
+        <div class="detail-hero">
+          <img class="detail-cover" src="${esc(cover)}" alt="" />
+          <div class="detail-info">
+            <div class="detail-title">❤️ 我的收藏</div>
+            <div class="muted small">对小爱说“播放我的收藏”或“收藏这首歌”</div>
+          </div>
         </div>
       `;
       $('btn-back-pl').onclick = loadPlaylists;
@@ -878,13 +945,20 @@
       const d = await api(`/api/v1/playlists/${id}`);
       const pl = d.playlist;
       const tracks = d.tracks || [];
+      const cover = pl.cover_url ? normalizeCover(pl.cover_url) : ((tracks.length && tracks[0].pic_url) ? normalizeCover(tracks[0].pic_url) : '/icon.svg');
       detail.innerHTML = `
         <div class="section-head">
           <button class="btn small" id="btn-back-pl">← 返回</button>
-          <h3>${esc(pl.name)} (${tracks.length})</h3>
           <div style="display:flex;gap:6px">
             ${pl.source_type === 'wy' ? '<button class="btn small" id="btn-sync-pl">🔄 同步</button>' : ''}
             <button class="btn small danger" id="btn-del-pl">删</button>
+          </div>
+        </div>
+        <div class="detail-hero">
+          <img class="detail-cover" src="${esc(cover)}" alt="" />
+          <div class="detail-info">
+            <div class="detail-title">${esc(pl.name)}</div>
+            <div class="muted small">${tracks.length} 首 · 对小爱说“播放歌单${esc(pl.name)}”</div>
           </div>
         </div>
       `;
@@ -951,12 +1025,16 @@
       }
       const tracks = items.map((i) => i.track);
       act.appendChild(makePlayAllBar(tracks, '好的，播放最近听过的歌曲'));
+      box.classList.add('track-list');
       items.forEach((it, idx) => {
         const t = it.track;
         const row = document.createElement('div');
         row.className = 'track-row';
-        const dev = it.device === 'xiaoai' ? '🔊 小爱' : '📱 手机';
+        row.dataset.tkey = t.track_key || (t.source + ':' + t.source_id + ':' + t.name);
+        const dev = it.device === 'xiaoai' ? '🔊 小爱' : (it.device === 'netease' ? '☁️ 网易云' : '📱 手机');
+        const cover = normalizeCover(t.pic_url);
         row.innerHTML = `
+          <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
           <div class="track-meta">
             <div class="track-name">${esc(t.name)}</div>
             <div class="track-sub">${esc(t.singer || '')} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
@@ -966,11 +1044,13 @@
             <button class="icon-btn" data-act="cast">🔊</button>
           </div>
         `;
+        row.querySelector('.track-cover').onclick = () => playLocalQueue(tracks, idx);
         row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
-      row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
         row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
         box.appendChild(row);
       });
+      highlightPlayingTracks();
     } catch (e) { toast(e.message); }
   }
   $('btn-refresh-history').onclick = () => loadHistory(true);
