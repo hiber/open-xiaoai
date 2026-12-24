@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=12" />
+  <link rel="stylesheet" href="/style.css?v=13" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -23,7 +23,7 @@
         <input id="login-code-input" type="password" placeholder="请输入家庭邀请码（或管理员密码）后回车" autocomplete="off" />
         <label class="check-row" style="margin:6px 0 0">
           <input id="login-remember" type="checkbox" checked />
-          <span>记住此设备 30 天</span>
+          <span>长期记住此设备</span>
         </label>
       </form>
       <div id="login-wy-pane" class="qr-box hidden">
@@ -50,7 +50,6 @@
         <button id="btn-open-admin" class="btn small hidden">⚙️ 管理</button>
         <button id="btn-open-wy-auth" class="btn small">绑定网易云</button>
         <button id="btn-open-import" class="btn small primary">导入</button>
-        <button id="btn-logout" class="btn small ghost">退出</button>
       </div>
     </header>
 
@@ -251,6 +250,8 @@
         </label>
         <button type="submit" class="btn primary full">保存设置</button>
       </form>
+      <hr class="modal-divider" />
+      <button type="button" id="btn-logout" class="btn danger full">退出当前账号</button>
     </div>
   </div>
 
@@ -302,6 +303,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
 </body>
 </html>

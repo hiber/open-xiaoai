@@ -318,6 +318,7 @@
           ${opts.removeFav ? '<button class="icon-btn" data-act="unfav" title="取消收藏">💔</button>' : '<button class="icon-btn" data-act="fav" title="收藏">❤️</button>'}
         </div>
       `;
+      row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
       row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
       row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
       const favBtn = row.querySelector('[data-act="fav"]');
@@ -729,7 +730,8 @@
             <button class="icon-btn" data-act="cast">🔊</button>
           </div>
         `;
-        row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
+      row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
         row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
         box.appendChild(row);
       });
@@ -1153,8 +1155,11 @@
   };
 
   $('btn-logout').onclick = async () => {
+    if (!confirm('确定要退出当前账号吗？退出后需要重新登录。')) return;
+    $('profile-modal').classList.add('hidden');
     await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
     state.user = null;
+    state.streamToken = '';
     $('btn-open-admin').classList.add('hidden');
     showLogin();
   };

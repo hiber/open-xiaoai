@@ -28,7 +28,7 @@ var pwaFS embed.FS
 
 const (
 	pwaSessionCookieName = "xiaoai_hub_session"
-	pwaSessionTTL        = 30 * 24 * time.Hour
+	pwaSessionTTL        = 365 * 24 * time.Hour
 	discoverCacheTTL     = 10 * time.Minute
 	wySyncCacheTTL       = 2 * time.Minute
 )
@@ -270,7 +270,7 @@ func (p *pwaServer) allowPublicQRCreate() bool {
 }
 
 const inviteGateCookieName = "xiaoai_invite_gate"
-const inviteGateTTL = 30 * 24 * time.Hour
+const inviteGateTTL = 365 * 24 * time.Hour
 
 func (p *pwaServer) signGate(exp int64) string {
 	payload := fmt.Sprintf("gate.%d", exp)
@@ -578,6 +578,22 @@ func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
 func (p *pwaServer) handleMe(w http.ResponseWriter, r *http.Request, u *HubUser) {
 	switch r.Method {
 	case http.MethodGet:
+		// 滑动续期：每次打开应用自动续期会话（与已通过的设备闸门）365 天，实现长期免重登
+		p.setSessionCookie(w, r, u.ID)
+		if p.pwaConfig().RequiresInviteCode() && p.hasInviteGate(r) {
+			exp := time.Now().Add(inviteGateTTL).Unix()
+			isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+			http.SetCookie(w, &http.Cookie{
+				Name:     inviteGateCookieName,
+				Value:    p.signGate(exp),
+				Path:     "/",
+				HttpOnly: true,
+				Secure:   isHTTPS,
+				SameSite: http.SameSiteLaxMode,
+				Expires:  time.Unix(exp, 0),
+				MaxAge:   int(inviteGateTTL.Seconds()),
+			})
+		}
 		writePWAJSON(w, http.StatusOK, map[string]any{"user": u, "stream_token": p.issueStreamToken(u.ID)})
 	case http.MethodPatch:
 		var req struct {
