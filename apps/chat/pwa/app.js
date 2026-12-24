@@ -1,4 +1,17 @@
 (() => {
+  window.addEventListener('error', (ev) => {
+    try {
+      const box = document.getElementById('login-screen');
+      const errEl = document.getElementById('login-error');
+      if (box && box.classList.contains('hidden') && document.getElementById('app-screen').classList.contains('hidden')) {
+        box.classList.remove('hidden');
+      }
+      if (errEl && !errEl.textContent) {
+        errEl.textContent = '页面脚本异常: ' + (ev.message || '请刷新重试');
+      }
+    } catch (_) {}
+  });
+
   const state = {
     user: null,
     wyBinding: null,
@@ -44,12 +57,11 @@
     return out;
   }
 
-  async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    const fetchOpts = Object.assign({ credentials: 'same-origin' }, opts, { headers: headers });
+    const res = await fetch(path, fetchOpts);
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       showLogin();
@@ -521,7 +533,7 @@
                   moreCard.remove();
                 } else {
                   moreCard.firstChild.textContent = '更多歌单 ›';
-                  plScroll.scrollTo({ left: plScroll.scrollWidth, behavior: 'smooth' });
+                  plScroll.scrollLeft = plScroll.scrollWidth;
                 }
               } catch (err) {
                 moreCard.firstChild.textContent = '更多歌单 ›';
@@ -814,7 +826,7 @@
         btn.textContent = '绑定网易云';
         $('daily-banner').classList.add('hidden');
       }
-    } catch {}
+    } catch (_) {}
   }
 
   async function startWYQRFlow() {

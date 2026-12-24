@@ -1,5 +1,5 @@
-const CACHE = 'xiaoai-music-pwa-v11';
-const ASSETS = ['/', '/index.html', '/style.css?v=10', '/app.js?v=10', '/icon.svg', '/manifest.webmanifest'];
+const CACHE = 'xiaoai-music-pwa-v12';
+const ASSETS = ['/', '/index.html', '/style.css?v=11', '/app.js?v=11', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
