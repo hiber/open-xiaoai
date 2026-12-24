@@ -445,6 +445,58 @@ func SearchWYPlaylistsPage(ctx context.Context, keyword string, limit, offset in
 	return out, resp.Result.PlaylistCount, nil
 }
 
+// FetchWYLyric 拉取网易云单曲的 LRC 歌词与中文翻译歌词（无需登录）。
+func FetchWYLyric(ctx context.Context, songID string) (lrc string, tlrc string, err error) {
+	songID = strings.TrimSpace(songID)
+	if songID == "" {
+		return "", "", fmt.Errorf("缺少歌曲 ID")
+	}
+	u := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%s&lv=1&kv=1&tv=-1", url.QueryEscape(songID))
+	var resp struct {
+		Code int `json:"code"`
+		Lrc  struct {
+			Lyric string `json:"lyric"`
+		} `json:"lrc"`
+		Tlyric struct {
+			Lyric string `json:"lyric"`
+		} `json:"tlyric"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return "", "", fmt.Errorf("拉取歌词失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return "", "", fmt.Errorf("歌词接口返回异常: %d", resp.Code)
+	}
+	return resp.Lrc.Lyric, resp.Tlyric.Lyric, nil
+}
+
+// SearchWYSongMeta 按歌名与歌手在网易云公开接口匹配首条单曲的 ID 与专辑封面（用于补全非网易云/本地曲目的封面与歌词）。
+func SearchWYSongMeta(ctx context.Context, name, singer string) (songID, picURL string, err error) {
+	q := strings.TrimSpace(strings.TrimSpace(name) + " " + strings.TrimSpace(singer))
+	if q == "" {
+		return "", "", nil
+	}
+	u := fmt.Sprintf("https://music.163.com/api/cloudsearch/pc?s=%s&type=1&limit=1&offset=0", url.QueryEscape(q))
+	var resp struct {
+		Code   int `json:"code"`
+		Result struct {
+			Songs []wyRawTrack `json:"songs"`
+		} `json:"result"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return "", "", err
+	}
+	if resp.Code != 200 || len(resp.Result.Songs) == 0 {
+		return "", "", nil
+	}
+	s := resp.Result.Songs[0]
+	if s.ID == 0 {
+		return "", "", nil
+	}
+	t := convertWYTrack(s)
+	return strconv.FormatInt(s.ID, 10), normalizeWYCover(t.PicURL), nil
+}
+
 func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {
 	if len(ids) == 0 {
 		return nil, nil

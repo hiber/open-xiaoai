@@ -184,6 +184,46 @@ main {
   border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,.45);
 }
 .mini-info { min-width: 0; flex: 1; }
+.clickable-plain { cursor: pointer; }
+.mini-cover {
+  width: 44px; height: 44px; border-radius: 10px; object-fit: cover; flex-shrink: 0;
+  background: #1f242c; border: 1px solid var(--border); cursor: pointer;
+}
+.speaker-cover {
+  width: 96px; height: 96px; border-radius: 16px; object-fit: cover;
+  margin: 12px auto 0; display: block; background: #1f242c; border: 1px solid var(--border);
+}
+.modal-player { max-width: 760px; max-height: 90vh; }
+.player-body { display: block; }
+.player-left { text-align: center; }
+.player-cover {
+  width: 170px; height: 170px; border-radius: 18px; object-fit: cover;
+  background: #1f242c; border: 1px solid var(--border); box-shadow: 0 10px 28px rgba(0,0,0,.45);
+  margin: 4px auto 12px; display: block;
+}
+.player-song-name { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
+.player-song-sub { margin-bottom: 12px; }
+.progress-row { display: flex; align-items: center; gap: 8px; margin: 6px 0 14px; }
+.time-txt { font-size: 11px; min-width: 36px; text-align: center; }
+.seek-slider { flex: 1; margin: 0; padding: 0; height: 24px; background: transparent; border: none; }
+.player-controls { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 12px; }
+.player-controls .icon-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; font-size: 18px; }
+.player-lyrics-box {
+  height: 220px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  text-align: center; padding: 16px 8px; border-top: 1px solid var(--border);
+}
+.lyric-line {
+  padding: 7px 6px; font-size: 14px; line-height: 1.5; color: var(--muted);
+  cursor: pointer; border-radius: 8px; transition: color .15s;
+}
+.lyric-line.active { color: #fff; font-size: 16px; font-weight: 700; background: rgba(59,130,246,.14); }
+.lyric-trans { font-size: 12px; opacity: .82; margin-top: 2px; font-weight: 400; }
+@media (min-width: 640px) {
+  .player-body { display: flex; align-items: flex-start; gap: 20px; }
+  .player-left { width: 260px; flex-shrink: 0; }
+  .player-cover { width: 220px; height: 220px; }
+  .player-lyrics-box { flex: 1; height: 380px; border-top: none; border-left: 1px solid var(--border); padding: 24px 14px; }
+}
 .mini-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-sub { font-size: 12px; color: var(--muted); }
 .mini-btns { display: flex; gap: 6px; }

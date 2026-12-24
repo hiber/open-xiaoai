@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/style.css?v=13" />
+  <link rel="stylesheet" href="/style.css?v=14" />
   <title>小爱家庭音乐</title>
 </head>
 <body>
@@ -123,6 +123,7 @@
       <section id="tab-speaker" class="tab-panel hidden">
         <div class="card speaker-card">
           <div id="speaker-device-title" class="speaker-title">小爱音箱实时状态</div>
+          <img id="speaker-cover" class="speaker-cover hidden" src="/icon.svg" alt="" />
           <div id="speaker-now" class="speaker-now">正在获取...</div>
           <div class="speaker-controls">
             <button class="btn" data-ctl="prev">⏮ 上一首</button>
@@ -143,7 +144,8 @@
 
     <!-- 底部本机播放器 -->
     <div id="mini-player" class="mini-player hidden">
-      <div class="mini-info">
+      <img id="mini-cover" class="mini-cover" src="/icon.svg" alt="" title="展开播放器与歌词" />
+      <div id="mini-info" class="mini-info clickable-plain" title="展开播放器与歌词">
         <div id="mini-title" class="mini-title">未播放</div>
         <div id="mini-sub" class="mini-sub"></div>
       </div>
@@ -302,7 +304,42 @@
     </div>
   </div>
 
+  <!-- 全屏正在播放与滚动歌词弹窗 -->
+  <div id="player-modal" class="modal hidden">
+    <div class="modal-card modal-player">
+      <div class="section-head">
+        <h3>正在播放</h3>
+        <div style="display:flex;gap:6px">
+          <button type="button" id="btn-toggle-tlrc" class="btn small hidden">译</button>
+          <button type="button" id="btn-close-player" class="btn small ghost">收起</button>
+        </div>
+      </div>
+      <div class="player-body">
+        <div class="player-left">
+          <img id="player-cover" class="player-cover" src="/icon.svg" alt="专辑封面" />
+          <div id="player-song-name" class="player-song-name">未播放</div>
+          <div id="player-song-sub" class="muted small player-song-sub"></div>
+          <div class="progress-row">
+            <span id="player-cur-time" class="muted time-txt">00:00</span>
+            <input id="player-seek" type="range" min="0" max="100" value="0" step="0.5" class="seek-slider" />
+            <span id="player-dur-time" class="muted time-txt">00:00</span>
+          </div>
+          <div class="player-controls">
+            <button type="button" id="pl-fav" class="icon-btn" title="收藏">❤️</button>
+            <button type="button" id="pl-prev" class="icon-btn" title="上一首">⏮</button>
+            <button type="button" id="pl-toggle" class="icon-btn primary" title="播放/暂停">▶️</button>
+            <button type="button" id="pl-next" class="icon-btn" title="下一首">⏭</button>
+            <button type="button" id="pl-cast" class="icon-btn" title="推到小爱音箱">🔊</button>
+          </div>
+        </div>
+        <div id="player-lyrics" class="player-lyrics-box">
+          <div class="muted small" style="padding:24px 0">暂无歌词</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=13"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>

@@ -22,6 +22,10 @@
     loginMode: 'wy',
     queue: [],
     queueIndex: -1,
+    lyrics: [],
+    lyricIndex: -1,
+    showTlrc: true,
+    lyricReqSeq: 0,
     playlists: [],
     discoverCat: '全部',
   };
@@ -206,6 +210,189 @@
     return `/api/v1/stream?${q.toString()}`;
   }
 
+  function normalizeCover(url) {
+    const u = String(url || '').trim();
+    if (!u) return '/icon.svg';
+    if (location.protocol === 'https:' && u.indexOf('http://') === 0) {
+      return 'https://' + u.slice(7);
+    }
+    return u;
+  }
+
+  function fmtTime(sec) {
+    if (!sec || !isFinite(sec) || sec < 0) return '00:00';
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  function updateMediaSession(t) {
+    if (!t) return;
+    document.title = t.name + (t.singer ? ' - ' + t.singer : '') + ' · 小爱家庭音乐';
+    if (!('mediaSession' in navigator)) return;
+    try {
+      const cover = normalizeCover(t.pic_url);
+      const art = cover !== '/icon.svg'
+        ? [
+            { src: cover, sizes: '300x300', type: 'image/jpeg' },
+            { src: cover.replace('param=300y300', 'param=512y512'), sizes: '512x512', type: 'image/jpeg' },
+          ]
+        : [{ src: location.origin + '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }];
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.name,
+        artist: t.singer || '',
+        album: t.album || '小爱家庭音乐',
+        artwork: art,
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        const p = audio.play();
+        if (p && p.catch) p.catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler('pause', () => { audio.pause(); });
+      navigator.mediaSession.setActionHandler('previoustrack', () => playLocalQueue(state.queue, (state.queueIndex - 1 + state.queue.length) % state.queue.length));
+      navigator.mediaSession.setActionHandler('nexttrack', () => playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length));
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (details && typeof details.seekTime === 'number' && isFinite(details.seekTime)) {
+          audio.currentTime = details.seekTime;
+        }
+      });
+    } catch (_) {}
+  }
+
+  function parseLRC(lrcText, tlrcText) {
+    const parseRaw = (txt) => {
+      const out = [];
+      const lines = String(txt || '').split(/\r?\n/);
+      const re = /\[(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?\]/g;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const times = [];
+        let m;
+        re.lastIndex = 0;
+        while ((m = re.exec(line)) !== null) {
+          const min = parseInt(m[1], 10);
+          const sec = parseInt(m[2], 10);
+          let ms = m[3] ? parseInt(m[3], 10) : 0;
+          if (m[3] && m[3].length === 1) ms *= 100;
+          else if (m[3] && m[3].length === 2) ms *= 10;
+          times.push(min * 60 + sec + ms / 1000);
+        }
+        const text = line.replace(re, '').trim();
+        if (!text || !times.length) continue;
+        for (let j = 0; j < times.length; j++) {
+          out.push({ time: times[j], text: text, trans: '' });
+        }
+      }
+      out.sort((a, b) => a.time - b.time);
+      return out;
+    };
+    const main = parseRaw(lrcText);
+    const trans = parseRaw(tlrcText);
+    if (main.length && trans.length) {
+      for (let i = 0; i < main.length; i++) {
+        for (let j = 0; j < trans.length; j++) {
+          if (Math.abs(trans[j].time - main[i].time) < 0.6) {
+            main[i].trans = trans[j].text;
+            break;
+          }
+        }
+      }
+    }
+    return main;
+  }
+
+  function renderLyricsBox() {
+    const box = $('player-lyrics');
+    box.innerHTML = '';
+    if (!state.lyrics.length) {
+      box.innerHTML = '<div class="muted small" style="padding:28px 0">暂无滚动歌词</div>';
+      return;
+    }
+    let hasTrans = false;
+    state.lyrics.forEach((ln, idx) => {
+      if (ln.trans) hasTrans = true;
+      const el = document.createElement('div');
+      el.className = 'lyric-line' + (idx === state.lyricIndex ? ' active' : '');
+      el.dataset.idx = String(idx);
+      let html = `<div>${esc(ln.text)}</div>`;
+      if (ln.trans && state.showTlrc) {
+        html += `<div class="lyric-trans">${esc(ln.trans)}</div>`;
+      }
+      el.innerHTML = html;
+      el.onclick = () => {
+        if (isFinite(ln.time)) {
+          audio.currentTime = ln.time;
+          if (audio.paused) {
+            const p = audio.play();
+            if (p && p.catch) p.catch(() => {});
+          }
+        }
+      };
+      box.appendChild(el);
+    });
+    $('btn-toggle-tlrc').classList.toggle('hidden', !hasTrans);
+    $('btn-toggle-tlrc').classList.toggle('primary', state.showTlrc);
+  }
+
+  function syncActiveLyric(curSec) {
+    if (!state.lyrics.length) return;
+    let idx = -1;
+    for (let i = 0; i < state.lyrics.length; i++) {
+      if (curSec >= state.lyrics[i].time - 0.15) idx = i;
+      else break;
+    }
+    if (idx === state.lyricIndex) return;
+    state.lyricIndex = idx;
+    const box = $('player-lyrics');
+    const nodes = box.querySelectorAll('.lyric-line');
+    for (let i = 0; i < nodes.length; i++) {
+      nodes[i].classList.toggle('active', i === idx);
+    }
+    if (idx >= 0 && nodes[idx]) {
+      const target = nodes[idx].offsetTop - box.clientHeight / 2 + nodes[idx].clientHeight / 2;
+      box.scrollTop = Math.max(0, target);
+    }
+  }
+
+  function applyTrackVisuals(t) {
+    const cover = normalizeCover(t.pic_url);
+    $('mini-cover').src = cover;
+    $('player-cover').src = cover;
+    $('player-song-name').textContent = t.name || '未播放';
+    $('player-song-sub').textContent = `${t.singer || '未知歌手'}${t.album ? ' · ' + t.album : ''}`;
+    updateMediaSession(t);
+  }
+
+  async function loadTrackLyricsAndCover(t) {
+    const seq = ++state.lyricReqSeq;
+    state.lyrics = [];
+    state.lyricIndex = -1;
+    $('btn-toggle-tlrc').classList.add('hidden');
+    $('player-lyrics').innerHTML = '<div class="muted small" style="padding:28px 0">加载歌词中...</div>';
+    try {
+      const q = new URLSearchParams();
+      if (t.track_key) q.set('track_key', t.track_key);
+      if (t.source) q.set('source', t.source);
+      if (t.source_id) q.set('source_id', t.source_id);
+      if (t.name) q.set('name', t.name);
+      if (t.singer) q.set('singer', t.singer);
+      if (t.local_path) q.set('local_path', t.local_path);
+      const d = await api('/api/v1/lyric?' + q.toString());
+      if (seq !== state.lyricReqSeq) return;
+      if (d.pic_url && !t.pic_url) {
+        t.pic_url = d.pic_url;
+        applyTrackVisuals(t);
+      }
+      state.lyrics = parseLRC(d.lrc || '', d.tlrc || '');
+      renderLyricsBox();
+      syncActiveLyric(audio.currentTime || 0);
+    } catch (_) {
+      if (seq === state.lyricReqSeq) {
+        $('player-lyrics').innerHTML = '<div class="muted small" style="padding:28px 0">暂无歌词</div>';
+      }
+    }
+  }
+
   function playLocalQueue(tracks, index) {
     if (!tracks || !tracks.length) return;
     state.queue = tracks.slice();
@@ -214,6 +401,10 @@
     $('mini-player').classList.remove('hidden');
     $('mini-title').textContent = t.name;
     $('mini-sub').textContent = `${t.singer || '未知歌手'} · ${state.queueIndex + 1}/${state.queue.length}`;
+    applyTrackVisuals(t);
+    $('player-seek').value = 0;
+    $('player-cur-time').textContent = '00:00';
+    $('player-dur-time').textContent = t.duration_ms ? fmtTime(t.duration_ms / 1000) : '00:00';
     try { if (!audio.paused) audio.pause(); } catch (_) {}
     audio.src = streamURL(t);
     const playPromise = audio.play();
@@ -221,15 +412,8 @@
       playPromise.catch((e) => toast('播放启动失败: ' + e.message));
     }
     $('mini-toggle').textContent = '⏸';
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: t.name,
-        artist: t.singer || '',
-        album: t.album || '小爱家庭音乐',
-      });
-      navigator.mediaSession.setActionHandler('previoustrack', () => playLocalQueue(state.queue, (state.queueIndex - 1 + state.queue.length) % state.queue.length));
-      navigator.mediaSession.setActionHandler('nexttrack', () => playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length));
-    }
+    $('pl-toggle').textContent = '⏸';
+    loadTrackLyricsAndCover(t);
   }
 
   audio.addEventListener('ended', () => {
@@ -237,21 +421,73 @@
       playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length);
     }
   });
-  audio.addEventListener('pause', () => { $('mini-toggle').textContent = '▶️'; });
-  audio.addEventListener('play', () => { $('mini-toggle').textContent = '⏸'; });
+  audio.addEventListener('pause', () => { $('mini-toggle').textContent = '▶️'; $('pl-toggle').textContent = '▶️'; });
+  audio.addEventListener('play', () => { $('mini-toggle').textContent = '⏸'; $('pl-toggle').textContent = '⏸'; });
+  audio.addEventListener('timeupdate', () => {
+    const cur = audio.currentTime || 0;
+    const dur = audio.duration || 0;
+    $('player-cur-time').textContent = fmtTime(cur);
+    if (dur && isFinite(dur)) {
+      $('player-dur-time').textContent = fmtTime(dur);
+      $('player-seek').max = dur;
+      $('player-seek').value = cur;
+      if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
+        try {
+          navigator.mediaSession.setPositionState({ duration: dur, playbackRate: audio.playbackRate || 1, position: cur });
+        } catch (_) {}
+      }
+    }
+    syncActiveLyric(cur);
+  });
 
-  $('mini-toggle').onclick = () => {
-    if (audio.paused) audio.play().catch(() => {});
-    else audio.pause();
+  const openPlayerModal = () => {
+    if (state.queueIndex >= 0 && state.queue[state.queueIndex]) {
+      $('player-modal').classList.remove('hidden');
+      syncActiveLyric(audio.currentTime || 0);
+    }
   };
-  $('mini-prev').onclick = () => {
+  $('mini-cover').onclick = openPlayerModal;
+  $('mini-info').onclick = openPlayerModal;
+  $('btn-close-player').onclick = () => $('player-modal').classList.add('hidden');
+  $('btn-toggle-tlrc').onclick = () => {
+    state.showTlrc = !state.showTlrc;
+    renderLyricsBox();
+  };
+  $('player-seek').oninput = () => {
+    const v = parseFloat($('player-seek').value);
+    if (isFinite(v)) audio.currentTime = v;
+  };
+
+  const togglePlayPause = () => {
+    if (audio.paused) {
+      const p = audio.play();
+      if (p && p.catch) p.catch(() => {});
+    } else {
+      audio.pause();
+    }
+  };
+  const playPrev = () => {
     if (state.queue.length) playLocalQueue(state.queue, (state.queueIndex - 1 + state.queue.length) % state.queue.length);
   };
-  $('mini-next').onclick = () => {
+  const playNext = () => {
     if (state.queue.length) playLocalQueue(state.queue, (state.queueIndex + 1) % state.queue.length);
   };
-  $('mini-cast').onclick = () => {
+  const castCurrent = () => {
     if (state.queue.length) castToSpeaker(state.queue, state.queueIndex, '');
+  };
+
+  $('mini-toggle').onclick = togglePlayPause;
+  $('mini-prev').onclick = playPrev;
+  $('mini-next').onclick = playNext;
+  $('mini-cast').onclick = castCurrent;
+  $('pl-toggle').onclick = togglePlayPause;
+  $('pl-prev').onclick = playPrev;
+  $('pl-next').onclick = playNext;
+  $('pl-cast').onclick = castCurrent;
+  $('pl-fav').onclick = () => {
+    if (state.queueIndex >= 0 && state.queue[state.queueIndex]) {
+      addFavorite(state.queue[state.queueIndex]);
+    }
   };
 
   async function castToSpeaker(tracks, startIndex, announce) {
@@ -753,6 +989,13 @@
       const tr = s.track || s.current;
       const cur = tr && tr.name ? `${tr.name}${tr.singer ? ' - ' + tr.singer : ''}` : '无正在播放的歌曲';
       $('speaker-now').textContent = `[${map[s.state] || s.state}] ${cur}`;
+      const spCov = $('speaker-cover');
+      if (tr && tr.pic_url) {
+        spCov.src = normalizeCover(tr.pic_url);
+        spCov.classList.remove('hidden');
+      } else {
+        spCov.classList.add('hidden');
+      }
     } catch (e) {
       $('speaker-now').textContent = e.message;
     }

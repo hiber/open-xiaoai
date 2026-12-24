@@ -13,6 +13,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,6 +134,7 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 
 	// 302 直连音频流（在线歌曲直跳 musicUrl，本地文件支持 Range；支持 ?tk= 兼容 iOS 10 CoreMedia 不带 Cookie）
 	mux.HandleFunc("/api/v1/stream", p.withStreamAuth(p.handleStream))
+	mux.HandleFunc("/api/v1/lyric", p.withAuth(p.handleLyric))
 
 	// 小爱音箱遥控、状态与语音历史
 	mux.HandleFunc("/api/v1/speaker/status", p.withAuth(p.handleSpeakerStatus))
@@ -1670,6 +1673,94 @@ func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubU
 	})
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, directURL, http.StatusFound)
+}
+
+func (p *pwaServer) handleLyric(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	trackKey := strings.TrimSpace(r.URL.Query().Get("track_key"))
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	sourceID := strings.TrimSpace(r.URL.Query().Get("source_id"))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	singer := strings.TrimSpace(r.URL.Query().Get("singer"))
+	localPath := strings.TrimSpace(r.URL.Query().Get("local_path"))
+	picURL := ""
+
+	if trackKey != "" {
+		if saved, err := p.store.GetTrack(trackKey); err == nil && saved != nil {
+			if source == "" {
+				source = saved.Source
+			}
+			if sourceID == "" {
+				sourceID = saved.SourceID
+			}
+			if name == "" {
+				name = saved.Name
+			}
+			if singer == "" {
+				singer = saved.Singer
+			}
+			if localPath == "" {
+				localPath = saved.LocalPath
+			}
+			picURL = saved.PicURL
+		}
+	}
+
+	cacheKey := fmt.Sprintf("lyric:%s:%s:%s:%s:%s", source, sourceID, name, singer, localPath)
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+
+	var lrc, tlrc string
+	// 1. 本地文件优先读取同目录同名 .lrc
+	if localPath != "" {
+		if mod := p.app.MusicModule(); mod != nil && mod.IsAllowedLocalPath(localPath) {
+			lrcPath := strings.TrimSuffix(localPath, filepath.Ext(localPath)) + ".lrc"
+			if data, err := os.ReadFile(lrcPath); err == nil && len(data) > 0 {
+				lrc = string(data)
+			}
+		}
+	}
+
+	// 2. 确定网易云歌曲 ID（直取 wy ID 或按歌名+歌手补全）
+	wyID := ""
+	if strings.EqualFold(source, "wy") && sourceID != "" {
+		wyID = sourceID
+	} else if strings.HasPrefix(trackKey, "lx:wy:") {
+		wyID = strings.TrimPrefix(trackKey, "lx:wy:")
+	}
+	if (wyID == "" || picURL == "") && name != "" {
+		if matchedID, matchedPic, err := lxgo.SearchWYSongMeta(r.Context(), name, singer); err == nil {
+			if wyID == "" && matchedID != "" {
+				wyID = matchedID
+			}
+			if picURL == "" && matchedPic != "" {
+				picURL = matchedPic
+			}
+		}
+	}
+
+	// 3. 若尚未有本地歌词且有网易云 ID，拉取官方 LRC + 翻译
+	if lrc == "" && wyID != "" {
+		if fetchedLrc, fetchedTlrc, err := lxgo.FetchWYLyric(r.Context(), wyID); err == nil {
+			lrc = fetchedLrc
+			tlrc = fetchedTlrc
+		}
+	}
+
+	payload := map[string]any{
+		"lrc":     lrc,
+		"tlrc":    tlrc,
+		"pic_url": picURL,
+	}
+	if lrc != "" || picURL != "" {
+		p.setDiscoverCache(cacheKey, payload)
+	}
+	writePWAJSON(w, http.StatusOK, payload)
 }
 
 // --- Speaker Remote Cast & Control ---
