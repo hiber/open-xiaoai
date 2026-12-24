@@ -14,6 +14,7 @@
 
   const state = {
     user: null,
+    streamToken: '',
     wyBinding: null,
     authConfig: { netease_login: true, allow_netease_signup: true, invite_code_required: false },
     qrTimer: null,
@@ -122,6 +123,7 @@
           } else if (c.code === 803 && c.user) {
             stopLoginQRPoll();
             state.user = c.user;
+            state.streamToken = c.stream_token || '';
             state.wyBinding = c.binding || null;
             toast(c.is_new_user ? '🎉 已通过网易云初始化账户，点击顶部昵称可设置小爱声纹' : '🎉 网易云扫码登录成功');
             showApp();
@@ -200,6 +202,7 @@
     if (track.name) q.set('name', track.name);
     if (track.singer) q.set('singer', track.singer);
     if (track.local_path) q.set('local_path', track.local_path);
+    if (state.streamToken) q.set('tk', state.streamToken);
     return `/api/v1/stream?${q.toString()}`;
   }
 
@@ -211,8 +214,12 @@
     $('mini-player').classList.remove('hidden');
     $('mini-title').textContent = t.name;
     $('mini-sub').textContent = `${t.singer || '未知歌手'} · ${state.queueIndex + 1}/${state.queue.length}`;
+    try { if (!audio.paused) audio.pause(); } catch (_) {}
     audio.src = streamURL(t);
-    audio.play().catch((e) => toast('播放启动失败: ' + e.message));
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((e) => toast('播放启动失败: ' + e.message));
+    }
     $('mini-toggle').textContent = '⏸';
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -1082,6 +1089,7 @@
       if (!res.ok) throw new Error(needGate ? '邀请码或管理员密码错误' : (d.error || '管理员密码错误'));
       stopLoginQRPoll();
       state.user = d.user;
+      state.streamToken = d.stream_token || '';
       $('login-code-input').value = '';
       showApp();
     } catch (err) {
@@ -1106,6 +1114,7 @@
       if (!res.ok) throw new Error(d.error || 'Cookie 登录失败');
       stopLoginQRPoll();
       state.user = d.user;
+      state.streamToken = d.stream_token || '';
       state.wyBinding = d.binding || null;
       toast(d.is_new_user ? '🎉 已通过网易云 Cookie 初始化账户' : '🎉 网易云 Cookie 登录成功');
       showApp();
@@ -1274,6 +1283,6 @@
 
   // Boot
   api('/api/v1/auth/me')
-    .then((d) => { state.user = d.user; showApp(); })
+    .then((d) => { state.user = d.user; state.streamToken = d.stream_token || ''; showApp(); })
     .catch(() => showLogin());
 })();

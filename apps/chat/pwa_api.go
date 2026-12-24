@@ -130,8 +130,8 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/import/netease/user", p.withAuth(p.handleImportWYUser))
 	mux.HandleFunc("/api/v1/import/netease/playlist", p.withAuth(p.handleImportWYPlaylist))
 
-	// 302 直连音频流（在线歌曲直跳 musicUrl，本地文件支持 Range）
-	mux.HandleFunc("/api/v1/stream", p.withAuth(p.handleStream))
+	// 302 直连音频流（在线歌曲直跳 musicUrl，本地文件支持 Range；支持 ?tk= 兼容 iOS 10 CoreMedia 不带 Cookie）
+	mux.HandleFunc("/api/v1/stream", p.withStreamAuth(p.handleStream))
 
 	// 小爱音箱遥控、状态与语音历史
 	mux.HandleFunc("/api/v1/speaker/status", p.withAuth(p.handleSpeakerStatus))
@@ -193,6 +193,28 @@ func (p *pwaServer) withAuth(next func(http.ResponseWriter, *http.Request, *HubU
 		}
 		next(w, r, u)
 	}
+}
+
+func (p *pwaServer) withStreamAuth(next func(http.ResponseWriter, *http.Request, *HubUser)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if u, ok := p.currentUser(r); ok {
+			next(w, r, u)
+			return
+		}
+		if tk := strings.TrimSpace(r.URL.Query().Get("tk")); tk != "" {
+			if uid, ok := p.verifyToken(tk); ok {
+				if u, err := p.store.GetUserByID(uid); err == nil {
+					next(w, r, u)
+					return
+				}
+			}
+		}
+		writePWAError(w, http.StatusUnauthorized, "请先登录")
+	}
+}
+
+func (p *pwaServer) issueStreamToken(userID int64) string {
+	return p.signToken(userID, time.Now().Add(pwaSessionTTL).Unix())
 }
 
 func (p *pwaServer) withAdmin(next func(http.ResponseWriter, *http.Request, *HubUser)) http.HandlerFunc {
@@ -387,7 +409,7 @@ func (p *pwaServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.setSessionCookie(w, r, u.ID)
-	writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+	writePWAJSON(w, http.StatusOK, map[string]any{"user": u, "stream_token": p.issueStreamToken(u.ID)})
 }
 
 func (p *pwaServer) handleAuthNetEaseQRCreate(w http.ResponseWriter, r *http.Request) {
@@ -474,11 +496,12 @@ func (p *pwaServer) handleAuthNetEaseQRCheck(w http.ResponseWriter, r *http.Requ
 		msg = "已通过网易云初始化新账户并登录"
 	}
 	writePWAJSON(w, http.StatusOK, map[string]any{
-		"code":        803,
-		"message":     msg,
-		"user":        u,
-		"binding":     b,
-		"is_new_user": isNew,
+		"code":         803,
+		"message":      msg,
+		"user":         u,
+		"binding":      b,
+		"is_new_user":  isNew,
+		"stream_token": p.issueStreamToken(u.ID),
 	})
 }
 
@@ -534,9 +557,10 @@ func (p *pwaServer) handleAuthNetEaseCookie(w http.ResponseWriter, r *http.Reque
 	log.Printf("✅ [pwa/wy-cookie] login ok user=%s (id=%d) wy_uid=%s is_new=%v", u.Username, u.ID, info.UID, isNew)
 	p.setSessionCookie(w, r, u.ID)
 	writePWAJSON(w, http.StatusOK, map[string]any{
-		"user":        u,
-		"binding":     b,
-		"is_new_user": isNew,
+		"user":         u,
+		"binding":      b,
+		"is_new_user":  isNew,
+		"stream_token": p.issueStreamToken(u.ID),
 	})
 }
 
@@ -554,7 +578,7 @@ func (p *pwaServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
 func (p *pwaServer) handleMe(w http.ResponseWriter, r *http.Request, u *HubUser) {
 	switch r.Method {
 	case http.MethodGet:
-		writePWAJSON(w, http.StatusOK, map[string]any{"user": u})
+		writePWAJSON(w, http.StatusOK, map[string]any{"user": u, "stream_token": p.issueStreamToken(u.ID)})
 	case http.MethodPatch:
 		var req struct {
 			DisplayName    string `json:"display_name"`
@@ -1610,9 +1634,16 @@ func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubU
 		writePWAError(w, http.StatusBadGateway, "获取播放直链失败: "+err.Error())
 		return
 	}
-	if _, err := url.ParseRequestURI(directURL); err != nil {
+	parsedURL, err := url.ParseRequestURI(directURL)
+	if err != nil {
 		writePWAError(w, http.StatusBadGateway, "无效的播放直链")
 		return
+	}
+	// HTTPS 页面下对已知支持 HTTPS 的音乐 CDN（如网易云 *.music.126.net）自动升级，避免 iOS 10 混合内容中断播放
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if isHTTPS && strings.EqualFold(parsedURL.Scheme, "http") && strings.HasSuffix(strings.ToLower(parsedURL.Hostname()), ".music.126.net") {
+		parsedURL.Scheme = "https"
+		directURL = parsedURL.String()
 	}
 	p.recordAndScrobble(u.ID, "pwa", HubTrack{
 		TrackKey: trackKey,
