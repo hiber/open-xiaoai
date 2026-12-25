@@ -26,6 +26,8 @@
     lyricIndex: -1,
     showTlrc: true,
     lyricReqSeq: 0,
+    activeTab: 'discover',
+    speakerName: '小爱',
     playlists: [],
     discoverCat: '全部',
   };
@@ -176,10 +178,12 @@
 
   function renderUserBadge() {
     if (!state.user) return;
-    const roleTag = state.user.role === 'admin' ? '[管理员] ' : '';
+    const roleTag = state.user.role === 'admin' ? '管理员 · ' : '';
     const childTag = state.user.is_child ? '🧸 ' : '';
-    const vp = state.user.voiceprint_name ? ` · 声纹:${state.user.voiceprint_name}` : ' · 点此设声纹';
-    $('user-badge').textContent = `${childTag}${roleTag}${state.user.display_name} (${state.user.username})${vp}`;
+    const vp = state.user.voiceprint_name ? `声纹:${state.user.voiceprint_name}` : '点击设置';
+    $('user-badge').textContent = `${childTag}${state.user.display_name}`;
+    $('sidebar-user-name').textContent = `${childTag}${state.user.display_name}`;
+    $('sidebar-user-sub').textContent = `${roleTag}${vp}`;
     $('btn-open-admin').classList.toggle('hidden', state.user.role !== 'admin');
   }
 
@@ -188,8 +192,10 @@
     $('login-screen').classList.add('hidden');
     $('app-screen').classList.remove('hidden');
     renderUserBadge();
+    renderSearchBrowse();
     loadNetEaseBinding();
     loadDiscover(state.discoverCat);
+    loadHomeRecent();
     loadPlaylists();
     loadSpeakerStatus();
   }
@@ -441,6 +447,8 @@
       $('player-dur-time').textContent = fmtTime(dur);
       $('player-seek').max = dur;
       $('player-seek').value = cur;
+      const fill = $('mini-progress-fill');
+      if (fill) fill.style.width = Math.min(100, Math.max(0, (cur / dur) * 100)) + '%';
       if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
         try {
           navigator.mediaSession.setPositionState({ duration: dur, playbackRate: audio.playbackRate || 1, position: cur });
@@ -587,12 +595,46 @@
     highlightPlayingTracks();
   }
 
-  // --- Discover (Charts + Featured Playlists) ---
+  // --- Discover (Apple Music Home) ---
   function showDiscoverHome() {
     $('discover-detail').classList.add('hidden');
-    $('search-results').classList.add('hidden');
     $('discover-home').classList.remove('hidden');
   }
+
+  async function loadHomeRecent() {
+    const wrap = $('home-recent-wrap');
+    const box = $('home-recent');
+    try {
+      const d = await api('/api/v1/history');
+      const items = (d.items || []).slice(0, 10);
+      if (!items.length) {
+        wrap.classList.add('hidden');
+        return;
+      }
+      wrap.classList.remove('hidden');
+      box.innerHTML = '';
+      const tracks = items.map((i) => i.track);
+      items.forEach((it, idx) => {
+        const t = it.track;
+        const card = document.createElement('div');
+        card.className = 'chart-card';
+        card.innerHTML = `
+          <div class="cover-wrap">
+            <img src="${esc(normalizeCover(t.pic_url))}" loading="lazy" alt="" />
+          </div>
+          <div class="card-title">${esc(t.name)}</div>
+        `;
+        card.onclick = () => playLocalQueue(tracks, idx);
+        box.appendChild(card);
+      });
+    } catch (_) {
+      wrap.classList.add('hidden');
+    }
+  }
+  $('btn-home-see-history').onclick = () => {
+    switchTab('playlists');
+    openHistory(false);
+  };
 
   async function loadDiscover(cat) {
     state.discoverCat = cat || '全部';
@@ -673,10 +715,25 @@
     }
   }
 
-  async function openDiscoverPlaylist(id) {
-    $('discover-home').classList.add('hidden');
-    $('search-results').classList.add('hidden');
-    const detail = $('discover-detail');
+  async function openDiscoverPlaylist(id, fromSearch) {
+    const isSearch = !!fromSearch || state.activeTab === 'search';
+    const detail = isSearch ? $('search-detail') : $('discover-detail');
+    const backLabel = isSearch ? '← 返回搜索' : '← 返回主页';
+    const goBack = () => {
+      detail.classList.add('hidden');
+      if (isSearch) {
+        if ($('search-input').value.trim()) $('search-results').classList.remove('hidden');
+        else $('search-browse').classList.remove('hidden');
+      } else {
+        $('discover-home').classList.remove('hidden');
+      }
+    };
+    if (isSearch) {
+      $('search-browse').classList.add('hidden');
+      $('search-results').classList.add('hidden');
+    } else {
+      $('discover-home').classList.add('hidden');
+    }
     detail.classList.remove('hidden');
     detail.innerHTML = '<div class="card muted small">正在拉取歌单曲目...</div>';
     try {
@@ -687,14 +744,14 @@
 
       const head = document.createElement('div');
       head.className = 'section-head';
-      head.innerHTML = `<button class="btn small" id="btn-back-disc">← 返回发现</button><span class="muted small">共 ${tracks.length} 首</span>`;
+      head.innerHTML = `<button class="btn small" data-back="1">${backLabel}</button><span class="muted small">共 ${tracks.length} 首</span>`;
       detail.appendChild(head);
-      $('btn-back-disc').onclick = showDiscoverHome;
+      head.querySelector('[data-back="1"]').onclick = goBack;
 
       const hero = document.createElement('div');
       hero.className = 'detail-hero';
       hero.innerHTML = `
-        <img class="detail-cover" src="${esc(pl.cover_url)}" alt="" />
+        <img class="detail-cover" src="${esc(normalizeCover(pl.cover_url))}" alt="" />
         <div class="detail-info">
           <div class="detail-title">${esc(pl.name)}</div>
           <div class="muted small">${esc((pl.description || '网易云官方歌单/榜单').slice(0, 70))}</div>
@@ -722,22 +779,61 @@
       detail.appendChild(listBox);
       renderTracks(listBox, tracks);
     } catch (e) {
-      detail.innerHTML = `<div class="section-head"><button class="btn small" id="btn-back-disc">← 返回发现</button></div><div class="card error-text">${esc(e.message)}</div>`;
-      $('btn-back-disc').onclick = showDiscoverHome;
+      detail.innerHTML = `<div class="section-head"><button class="btn small" data-back="1">${backLabel}</button></div><div class="card error-text">${esc(e.message)}</div>`;
+      detail.querySelector('[data-back="1"]').onclick = goBack;
     }
   }
 
-  // --- Search ---
+  // --- Search Tab ---
+  function renderSearchBrowse() {
+    const grid = $('search-browse-grid');
+    if (!grid) return;
+    const isChild = !!(state.user && state.user.is_child);
+    const tiles = isChild
+      ? [
+          { q: '儿歌', label: '🎵 热门儿歌', bg: 'linear-gradient(135deg,#fa2d48,#ff6b81)' },
+          { q: '儿童睡前故事', label: '🌙 睡前故事', bg: 'linear-gradient(135deg,#6366f1,#8b5cf6)' },
+          { q: '幼儿绘本故事', label: '📖 绘本童话', bg: 'linear-gradient(135deg,#f59e0b,#f97316)' },
+          { q: '英文儿歌', label: '🔤 英文启蒙', bg: 'linear-gradient(135deg,#10b981,#14b8a6)' },
+          { q: '古诗儿歌', label: '📜 古诗国学', bg: 'linear-gradient(135deg,#ec4899,#f43f5e)' },
+          { q: '宝宝轻音乐', label: '☁️ 哄睡轻音乐', bg: 'linear-gradient(135deg,#3b82f6,#06b6d4)' },
+        ]
+      : [
+          { q: '华语流行', label: '🎤 华语流行', bg: 'linear-gradient(135deg,#fa2d48,#ff6b81)' },
+          { q: '粤语经典', label: '💿 粤语经典', bg: 'linear-gradient(135deg,#6366f1,#8b5cf6)' },
+          { q: '周杰伦', label: '🎹 热门歌手', bg: 'linear-gradient(135deg,#f59e0b,#f97316)' },
+          { q: '轻音乐', label: '🌿 轻音乐', bg: 'linear-gradient(135deg,#10b981,#14b8a6)' },
+          { q: '民谣', label: '🎸 治愈民谣', bg: 'linear-gradient(135deg,#ec4899,#f43f5e)' },
+          { q: '儿童故事', label: '🧸 儿歌与故事', bg: 'linear-gradient(135deg,#3b82f6,#06b6d4)' },
+        ];
+    grid.innerHTML = '';
+    tiles.forEach((it) => {
+      const el = document.createElement('div');
+      el.className = 'browse-tile';
+      el.style.background = it.bg;
+      el.textContent = it.label;
+      el.onclick = () => {
+        $('search-input').value = it.q;
+        runSearch(it.q);
+      };
+      grid.appendChild(el);
+    });
+  }
+
+  function showSearchBrowse() {
+    $('search-results').classList.add('hidden');
+    $('search-detail').classList.add('hidden');
+    $('search-browse').classList.remove('hidden');
+  }
+
   $('search-input').addEventListener('input', () => {
-    if (!$('search-input').value.trim()) showDiscoverHome();
+    if (!$('search-input').value.trim()) showSearchBrowse();
   });
 
-  $('search-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const q = $('search-input').value.trim();
-    if (!q) return showDiscoverHome();
-    $('discover-home').classList.add('hidden');
-    $('discover-detail').classList.add('hidden');
+  async function runSearch(q) {
+    if (!q) return showSearchBrowse();
+    $('search-browse').classList.add('hidden');
+    $('search-detail').classList.add('hidden');
     const box = $('search-results');
     box.classList.remove('hidden');
     box.innerHTML = '<div class="card muted small">搜索中...</div>';
@@ -746,9 +842,9 @@
       box.innerHTML = '';
       const backBar = document.createElement('div');
       backBar.className = 'section-head';
-      backBar.innerHTML = `<button class="btn small" id="btn-clear-search">← 返回发现</button><span class="muted small">“${esc(q)}”</span>`;
+      backBar.innerHTML = `<button class="btn small" id="btn-clear-search">← 清除</button><span class="muted small">“${esc(q)}”</span>`;
       box.appendChild(backBar);
-      $('btn-clear-search').onclick = () => { $('search-input').value = ''; showDiscoverHome(); };
+      $('btn-clear-search').onclick = () => { $('search-input').value = ''; showSearchBrowse(); };
 
       if (d.playlists && d.playlists.length) {
         const hPl = document.createElement('h3');
@@ -769,7 +865,7 @@
               </div>
               <div class="card-title">${esc(item.name)}</div>
             `;
-            card.onclick = () => openDiscoverPlaylist(item.id);
+            card.onclick = () => openDiscoverPlaylist(item.id, true);
             if (moreCard && moreCard.parentNode === plScroll) plScroll.insertBefore(card, moreCard);
             else plScroll.appendChild(card);
           });
@@ -832,28 +928,66 @@
     } catch (err) {
       box.innerHTML = `<div class="card error-text">${esc(err.message)}</div>`;
     }
+  }
+
+  $('search-form').onsubmit = (e) => {
+    e.preventDefault();
+    runSearch($('search-input').value.trim());
   };
 
-  // --- Playlists & Favorites ---
+  // --- Library (Playlists, Favorites & History) ---
+  function renderSidebarPlaylists() {
+    const sb = $('sidebar-playlists');
+    if (!sb) return;
+    sb.innerHTML = '';
+    const favBtn = document.createElement('button');
+    favBtn.type = 'button';
+    favBtn.className = 'side-pl-item';
+    favBtn.innerHTML = '<span style="width:24px;text-align:center">❤️</span><span class="side-pl-name">我喜欢的音乐</span>';
+    favBtn.onclick = () => { switchTab('playlists'); openFavorites(); };
+    sb.appendChild(favBtn);
+
+    const histBtn = document.createElement('button');
+    histBtn.type = 'button';
+    histBtn.className = 'side-pl-item';
+    histBtn.innerHTML = '<span style="width:24px;text-align:center">🕘</span><span class="side-pl-name">最近播放</span>';
+    histBtn.onclick = () => { switchTab('playlists'); openHistory(false); };
+    sb.appendChild(histBtn);
+
+    (state.playlists || []).forEach((p) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'side-pl-item';
+      btn.innerHTML = `<img class="side-pl-thumb" src="${esc(normalizeCover(p.cover_url))}" loading="lazy" alt="" /><span class="side-pl-name">${esc(p.name)}</span>`;
+      btn.onclick = () => { switchTab('playlists'); openPlaylistDetail(p.id); };
+      sb.appendChild(btn);
+    });
+  }
+
   async function loadPlaylists() {
     $('playlist-detail').classList.add('hidden');
-    $('playlists-list').classList.remove('hidden');
+    $('playlists-list-wrap').classList.remove('hidden');
     try {
       const [favRes, plRes] = await Promise.all([api('/api/v1/favorites'), api('/api/v1/playlists')]);
       const favTracks = favRes.tracks || [];
       state.playlists = plRes.playlists || [];
+      renderSidebarPlaylists();
       const box = $('playlists-list');
       box.innerHTML = '';
+
+      const quickGrid = document.createElement('div');
+      quickGrid.className = 'lib-quick-grid';
 
       const favCover = (favTracks.length && favTracks[0].pic_url) ? normalizeCover(favTracks[0].pic_url) : '/icon.svg';
       const favCard = document.createElement('div');
       favCard.className = 'fav-hero-card';
+      favCard.style.marginBottom = '0';
       favCard.innerHTML = `
         <div class="fav-hero-left">
           <img class="fav-hero-cover" src="${esc(favCover)}" alt="" />
           <div style="min-width:0">
             <div class="fav-hero-title">❤️ 我的收藏</div>
-            <div class="muted small">${favTracks.length} 首 · 与网易云和小爱声纹同步</div>
+            <div class="muted small">${favTracks.length} 首 · 与网易云和小爱同步</div>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -862,7 +996,24 @@
         </div>
       `;
       favCard.onclick = () => openFavorites();
-      box.appendChild(favCard);
+      quickGrid.appendChild(favCard);
+
+      const histCard = document.createElement('div');
+      histCard.className = 'lib-quick-card';
+      histCard.innerHTML = `
+        <div class="fav-hero-left">
+          <div class="fav-hero-cover" style="display:flex;align-items:center;justify-content:center;font-size:24px;background:#23252f">🕘</div>
+          <div style="min-width:0">
+            <div class="fav-hero-title">最近播放</div>
+            <div class="muted small">手机、小爱与网易云云端记录</div>
+          </div>
+        </div>
+        <span>›</span>
+      `;
+      histCard.onclick = () => openHistory(false);
+      quickGrid.appendChild(histCard);
+      box.appendChild(quickGrid);
+
       const qFavBtn = $('btn-quick-play-fav');
       if (qFavBtn) {
         qFavBtn.onclick = (ev) => {
@@ -874,7 +1025,7 @@
       if (!state.playlists.length) {
         const empty = document.createElement('div');
         empty.className = 'card muted small';
-        empty.textContent = '暂无歌单，点右上角「+ 新建歌单」或「🔄 同步网易云」';
+        empty.textContent = '暂无歌单，点右上角「+ 新建」或「🔄 同步」';
         box.appendChild(empty);
         return;
       }
@@ -905,7 +1056,7 @@
   }
 
   async function openFavorites() {
-    $('playlists-list').classList.add('hidden');
+    $('playlists-list-wrap').classList.add('hidden');
     const detail = $('playlist-detail');
     detail.classList.remove('hidden');
     detail.innerHTML = '<div class="card muted small">加载收藏...</div>';
@@ -915,7 +1066,7 @@
       const cover = (tracks.length && tracks[0].pic_url) ? normalizeCover(tracks[0].pic_url) : '/icon.svg';
       detail.innerHTML = `
         <div class="section-head">
-          <button class="btn small" id="btn-back-pl">← 返回</button>
+          <button class="btn small" id="btn-back-pl">← 返回资料库</button>
           <span class="muted small">共 ${tracks.length} 首</span>
         </div>
         <div class="detail-hero">
@@ -936,8 +1087,67 @@
     }
   }
 
+  async function openHistory(refresh) {
+    $('playlists-list-wrap').classList.add('hidden');
+    const detail = $('playlist-detail');
+    detail.classList.remove('hidden');
+    detail.innerHTML = '<div class="card muted small">加载最近播放...</div>';
+    try {
+      const d = await api(refresh ? '/api/v1/history?refresh=1' : '/api/v1/history');
+      const items = d.items || [];
+      detail.innerHTML = `
+        <div class="section-head">
+          <button class="btn small" id="btn-back-pl">← 返回资料库</button>
+          <h3>🕘 最近播放 (${items.length})</h3>
+          <button class="btn small" id="btn-refresh-history-in">🔄 刷新</button>
+        </div>
+      `;
+      $('btn-back-pl').onclick = loadPlaylists;
+      $('btn-refresh-history-in').onclick = () => openHistory(true);
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'card muted small';
+        empty.textContent = '暂无播放记录';
+        detail.appendChild(empty);
+        return;
+      }
+      const tracks = items.map((i) => i.track);
+      detail.appendChild(makePlayAllBar(tracks, '好的，播放最近听过的歌曲'));
+      const listBox = document.createElement('div');
+      listBox.className = 'track-list';
+      items.forEach((it, idx) => {
+        const t = it.track;
+        const row = document.createElement('div');
+        row.className = 'track-row';
+        row.dataset.tkey = t.track_key || (t.source + ':' + t.source_id + ':' + t.name);
+        const dev = it.device === 'xiaoai' ? '🔊 小爱' : (it.device === 'netease' ? '☁️ 网易云' : '📱 手机');
+        const cover = normalizeCover(t.pic_url);
+        row.innerHTML = `
+          <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
+          <div class="track-meta">
+            <div class="track-name">${esc(t.name)}</div>
+            <div class="track-sub">${esc(t.singer || '')} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
+          </div>
+          <div class="track-actions">
+            <button class="icon-btn primary" data-act="play">▶️</button>
+            <button class="icon-btn" data-act="cast">🔊</button>
+          </div>
+        `;
+        row.querySelector('.track-cover').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
+        row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
+        listBox.appendChild(row);
+      });
+      detail.appendChild(listBox);
+      highlightPlayingTracks();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
   async function openPlaylistDetail(id) {
-    $('playlists-list').classList.add('hidden');
+    $('playlists-list-wrap').classList.add('hidden');
     const detail = $('playlist-detail');
     detail.classList.remove('hidden');
     detail.innerHTML = '<div class="card muted small">加载歌单...</div>';
@@ -948,7 +1158,7 @@
       const cover = pl.cover_url ? normalizeCover(pl.cover_url) : ((tracks.length && tracks[0].pic_url) ? normalizeCover(tracks[0].pic_url) : '/icon.svg');
       detail.innerHTML = `
         <div class="section-head">
-          <button class="btn small" id="btn-back-pl">← 返回</button>
+          <button class="btn small" id="btn-back-pl">← 返回资料库</button>
           <div style="display:flex;gap:6px">
             ${pl.source_type === 'wy' ? '<button class="btn small" id="btn-sync-pl">🔄 同步</button>' : ''}
             <button class="btn small danger" id="btn-del-pl">删</button>
@@ -1009,59 +1219,17 @@
     } catch (e) { toast(e.message); }
   };
 
-  // --- History ---
-  async function loadHistory(refresh = false) {
-    const box = $('history-list');
-    const act = $('history-actions');
-    act.innerHTML = '';
-    box.innerHTML = '<div class="card muted small">加载中...</div>';
-    try {
-      const d = await api(refresh ? '/api/v1/history?refresh=1' : '/api/v1/history');
-      const items = d.items || [];
-      box.innerHTML = '';
-      if (!items.length) {
-        box.innerHTML = '<div class="card muted small">暂无播放记录</div>';
-        return;
-      }
-      const tracks = items.map((i) => i.track);
-      act.appendChild(makePlayAllBar(tracks, '好的，播放最近听过的歌曲'));
-      box.classList.add('track-list');
-      items.forEach((it, idx) => {
-        const t = it.track;
-        const row = document.createElement('div');
-        row.className = 'track-row';
-        row.dataset.tkey = t.track_key || (t.source + ':' + t.source_id + ':' + t.name);
-        const dev = it.device === 'xiaoai' ? '🔊 小爱' : (it.device === 'netease' ? '☁️ 网易云' : '📱 手机');
-        const cover = normalizeCover(t.pic_url);
-        row.innerHTML = `
-          <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
-          <div class="track-meta">
-            <div class="track-name">${esc(t.name)}</div>
-            <div class="track-sub">${esc(t.singer || '')} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
-          </div>
-          <div class="track-actions">
-            <button class="icon-btn primary" data-act="play">▶️</button>
-            <button class="icon-btn" data-act="cast">🔊</button>
-          </div>
-        `;
-        row.querySelector('.track-cover').onclick = () => playLocalQueue(tracks, idx);
-        row.querySelector('.track-meta').onclick = () => playLocalQueue(tracks, idx);
-        row.querySelector('[data-act="play"]').onclick = () => playLocalQueue(tracks, idx);
-        row.querySelector('[data-act="cast"]').onclick = () => castToSpeaker(tracks, idx, '');
-        box.appendChild(row);
-      });
-      highlightPlayingTracks();
-    } catch (e) { toast(e.message); }
-  }
-  $('btn-refresh-history').onclick = () => loadHistory(true);
-
   // --- Speaker Remote & Voice History ---
   async function loadSpeakerStatus() {
     try {
       const s = await api('/api/v1/speaker/status');
       const dev = s.device || {};
       const devName = dev.name || '小爱';
-      $('tab-speaker-label').textContent = dev.connected ? devName : `${devName}(离线)`;
+      state.speakerName = devName;
+      const label = dev.connected ? devName : `${devName}(离线)`;
+      $('tab-speaker-label').textContent = label;
+      $('side-speaker-label').textContent = label;
+      if (state.activeTab === 'speaker') $('page-title').textContent = devName;
       const statusDot = dev.connected ? '🟢 在线' : '⚪ 离线';
       const modelTag = dev.model ? ` (${dev.model})` : '';
       $('speaker-device-title').textContent = `${devName}${modelTag} · ${statusDot}`;
@@ -1152,10 +1320,15 @@
       const btn = $('btn-open-wy-auth');
       if (state.wyBinding) {
         btn.textContent = `☁️ ${state.wyBinding.wy_nickname}`;
+        const av = normalizeCover(state.wyBinding.wy_avatar);
+        $('topbar-avatar').src = av;
+        $('sidebar-avatar').src = av;
         $('daily-banner').classList.remove('hidden');
         $('daily-banner-sub').textContent = `${state.wyBinding.wy_nickname} 的网易云日推 · 小爱可说“播放每日推荐”`;
       } else {
-        btn.textContent = '绑定网易云';
+        btn.textContent = '☁️ 绑定网易云';
+        $('topbar-avatar').src = '/icon.svg';
+        $('sidebar-avatar').src = '/icon.svg';
         $('daily-banner').classList.add('hidden');
       }
     } catch (_) {}
@@ -1200,6 +1373,7 @@
   }
 
   $('btn-open-wy-auth').onclick = () => {
+    $('profile-modal').classList.add('hidden');
     $('wy-auth-modal').classList.remove('hidden');
     if (state.wyBinding) {
       stopQRPoll();
@@ -1355,20 +1529,32 @@
   $('btn-import-pl-as-list').onclick = () => importWYPlaylist($('wy-pl-input').value.trim(), $('wy-cookie-pl').value.trim(), 'playlist');
   $('btn-import-pl-as-fav').onclick = () => importWYPlaylist($('wy-pl-input').value.trim(), $('wy-cookie-pl').value.trim(), 'favorites');
 
-  // --- Tabs & Auth ---
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
-      $(`tab-${btn.dataset.tab}`).classList.remove('hidden');
-      if (btn.dataset.tab === 'playlists') loadPlaylists();
-      if (btn.dataset.tab === 'history') loadHistory();
-      if (btn.dataset.tab === 'speaker') {
-        loadSpeakerStatus();
-        loadSpeakerHistory();
-      }
+  // --- Tabs & Sidebar Navigation ---
+  function switchTab(tab) {
+    state.activeTab = tab;
+    const titles = {
+      discover: '主页',
+      playlists: '资料库',
+      search: '搜索',
+      speaker: state.speakerName || '小爱',
     };
+    $('page-title').textContent = titles[tab] || '家庭音乐';
+    document.querySelectorAll('.tab-btn, .side-nav-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
+    const panel = $(`tab-${tab}`);
+    if (panel) panel.classList.remove('hidden');
+    if (tab === 'discover') loadHomeRecent();
+    if (tab === 'playlists') loadPlaylists();
+    if (tab === 'search') renderSearchBrowse();
+    if (tab === 'speaker') {
+      loadSpeakerStatus();
+      loadSpeakerHistory();
+    }
+  }
+  document.querySelectorAll('.tab-btn, .side-nav-btn').forEach((btn) => {
+    btn.onclick = () => switchTab(btn.dataset.tab);
   });
 
   $('btn-refresh-login-qr').onclick = startLoginQR;
@@ -1448,13 +1634,15 @@
     }
   };
 
-  $('user-badge').onclick = () => {
+  const openAccountModal = () => {
     if (!state.user) return;
     $('profile-display-name').value = state.user.display_name || '';
     $('profile-voiceprint-name').value = state.user.voiceprint_name || '';
     $('profile-is-child').checked = !!state.user.is_child;
     $('profile-modal').classList.remove('hidden');
   };
+  $('btn-account').onclick = openAccountModal;
+  $('sidebar-user-btn').onclick = openAccountModal;
   $('btn-close-profile').onclick = () => $('profile-modal').classList.add('hidden');
   $('profile-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -1469,6 +1657,7 @@
       });
       state.user = d.user;
       renderUserBadge();
+      renderSearchBrowse();
       $('profile-modal').classList.add('hidden');
       toast(state.user.is_child ? '已切换至儿童模式 🧸' : '个人资料已保存');
       loadDiscover('全部');
@@ -1553,6 +1742,7 @@
   }
 
   $('btn-open-admin').onclick = () => {
+    $('profile-modal').classList.add('hidden');
     $('admin-modal').classList.remove('hidden');
     switchAdminTab('cfg');
   };
