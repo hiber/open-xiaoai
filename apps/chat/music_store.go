@@ -108,7 +108,9 @@ type HubTrack struct {
 	SourceID   string `json:"source_id,omitempty"`
 	Name       string `json:"name"`
 	Singer     string `json:"singer"`
+	ArtistID   string `json:"artist_id,omitempty"`
 	Album      string `json:"album,omitempty"`
+	AlbumID    string `json:"album_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	PicURL     string `json:"pic_url,omitempty"`
 	LocalPath  string `json:"local_path,omitempty"`

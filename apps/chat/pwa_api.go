@@ -1002,44 +1002,232 @@ func (p *pwaServer) handleDiscoverPlaylist(w http.ResponseWriter, r *http.Reques
 	writePWAJSON(w, http.StatusOK, payload)
 }
 
+func entitySourceOrder(preferred string) []string {
+	switch strings.ToLower(strings.TrimSpace(preferred)) {
+	case "tx":
+		return []string{"tx", "kw", "wy"}
+	case "kw":
+		return []string{"kw", "tx", "wy"}
+	default:
+		return []string{"wy", "tx", "kw"}
+	}
+}
+
+func fetchArtistBySource(ctx context.Context, src, id, name string) (map[string]any, error) {
+	switch src {
+	case "tx":
+		if id == "" {
+			resolved, err := lxgo.SearchTXArtistMid(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchTXArtistDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"artist": map[string]any{
+				"source":     "tx",
+				"id":         detail.ID,
+				"name":       detail.Name,
+				"avatar_url": detail.AvatarURL,
+				"brief_desc": detail.BriefDesc,
+			},
+			"albums": detail.Albums,
+			"tracks": entityTracksToHub(detail.HotSongs),
+		}, nil
+	case "kw":
+		if id == "" {
+			resolved, err := lxgo.SearchKWArtistID(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchKWArtistDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"artist": map[string]any{
+				"source":     "kw",
+				"id":         detail.ID,
+				"name":       detail.Name,
+				"avatar_url": detail.AvatarURL,
+				"brief_desc": detail.BriefDesc,
+			},
+			"albums": detail.Albums,
+			"tracks": entityTracksToHub(detail.HotSongs),
+		}, nil
+	default:
+		if id == "" {
+			resolved, err := lxgo.SearchWYArtistID(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchWYArtistDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		albums := make([]lxgo.EntityAlbumSummary, 0, len(detail.Albums))
+		for _, a := range detail.Albums {
+			albums = append(albums, lxgo.EntityAlbumSummary{
+				Source:      "wy",
+				ID:          a.ID,
+				Name:        a.Name,
+				ArtistName:  a.ArtistName,
+				CoverURL:    a.CoverURL,
+				PublishYear: a.PublishYear,
+				Size:        a.Size,
+			})
+		}
+		return map[string]any{
+			"artist": map[string]any{
+				"source":     "wy",
+				"id":         detail.ID,
+				"name":       detail.Name,
+				"avatar_url": detail.AvatarURL,
+				"brief_desc": detail.BriefDesc,
+			},
+			"albums": albums,
+			"tracks": wyTracksToHub(detail.HotSongs),
+		}, nil
+	}
+}
+
+func fetchAlbumBySource(ctx context.Context, src, id, name, singer string) (map[string]any, error) {
+	switch src {
+	case "tx":
+		if id == "" {
+			resolved, err := lxgo.SearchTXAlbumMid(ctx, name, singer)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchTXAlbumDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"album": map[string]any{
+				"source":       "tx",
+				"id":           detail.ID,
+				"name":         detail.Name,
+				"artist_id":    detail.ArtistID,
+				"artist_name":  detail.ArtistName,
+				"cover_url":    detail.CoverURL,
+				"description":  detail.Description,
+				"publish_year": detail.PublishYear,
+			},
+			"tracks": entityTracksToHub(detail.Tracks),
+		}, nil
+	case "kw":
+		if id == "" {
+			resolved, err := lxgo.SearchKWAlbumID(ctx, name, singer)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchKWAlbumDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"album": map[string]any{
+				"source":       "kw",
+				"id":           detail.ID,
+				"name":         detail.Name,
+				"artist_id":    detail.ArtistID,
+				"artist_name":  detail.ArtistName,
+				"cover_url":    detail.CoverURL,
+				"description":  detail.Description,
+				"publish_year": detail.PublishYear,
+			},
+			"tracks": entityTracksToHub(detail.Tracks),
+		}, nil
+	default:
+		if id == "" {
+			resolved, err := lxgo.SearchWYAlbumID(ctx, name, singer)
+			if err != nil {
+				return nil, err
+			}
+			id = resolved
+		}
+		detail, err := lxgo.FetchWYAlbumDetail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"album": map[string]any{
+				"source":       "wy",
+				"id":           detail.ID,
+				"name":         detail.Name,
+				"artist_id":    detail.ArtistID,
+				"artist_name":  detail.ArtistName,
+				"cover_url":    detail.CoverURL,
+				"description":  detail.Description,
+				"publish_year": detail.PublishYear,
+			},
+			"tracks": wyTracksToHub(detail.Tracks),
+		}, nil
+	}
+}
+
 func (p *pwaServer) handleArtist(w http.ResponseWriter, r *http.Request, _ *HubUser) {
 	if r.Method != http.MethodGet {
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
+	src := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if id == "" && name == "" {
 		writePWAError(w, http.StatusBadRequest, "缺少歌手 ID 或名称")
 		return
 	}
-	cacheKey := "artist:" + id + ":" + strings.ToLower(name)
+	cacheKey := "artist:" + src + ":" + id + ":" + strings.ToLower(name)
 	if cached, ok := p.getDiscoverCache(cacheKey); ok {
 		writePWAJSON(w, http.StatusOK, cached)
 		return
 	}
-	if id == "" {
-		resolved, err := lxgo.SearchWYArtistID(r.Context(), name)
-		if err != nil {
-			writePWAError(w, http.StatusNotFound, err.Error())
-			return
+	// 有显式 ID 时优先按指定源直查；失败且有名称时再走跨源兜底。
+	var (
+		payload map[string]any
+		lastErr error
+	)
+	if id != "" {
+		primary := src
+		if primary != "tx" && primary != "kw" && primary != "wy" {
+			primary = "wy"
 		}
-		id = resolved
+		payload, lastErr = fetchArtistBySource(r.Context(), primary, id, name)
 	}
-	detail, err := lxgo.FetchWYArtistDetail(r.Context(), id)
-	if err != nil {
-		writePWAError(w, http.StatusBadGateway, err.Error())
+	if payload == nil && name != "" {
+		for _, cand := range entitySourceOrder(src) {
+			if id != "" && cand == src {
+				continue
+			}
+			res, err := fetchArtistBySource(r.Context(), cand, "", name)
+			if err == nil && res != nil {
+				payload = res
+				break
+			}
+			lastErr = err
+		}
+	}
+	if payload == nil {
+		msg := "未找到作者信息"
+		if lastErr != nil {
+			msg = lastErr.Error()
+		}
+		writePWAError(w, http.StatusNotFound, msg)
 		return
-	}
-	payload := map[string]any{
-		"artist": map[string]any{
-			"id":         detail.ID,
-			"name":       detail.Name,
-			"avatar_url": detail.AvatarURL,
-			"brief_desc": detail.BriefDesc,
-		},
-		"albums": detail.Albums,
-		"tracks": wyTracksToHub(detail.HotSongs),
 	}
 	p.setDiscoverCache(cacheKey, payload)
 	writePWAJSON(w, http.StatusOK, payload)
@@ -1050,6 +1238,7 @@ func (p *pwaServer) handleAlbum(w http.ResponseWriter, r *http.Request, _ *HubUs
 		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
 		return
 	}
+	src := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	singer := strings.TrimSpace(r.URL.Query().Get("singer"))
@@ -1057,35 +1246,42 @@ func (p *pwaServer) handleAlbum(w http.ResponseWriter, r *http.Request, _ *HubUs
 		writePWAError(w, http.StatusBadRequest, "缺少专辑 ID 或名称")
 		return
 	}
-	cacheKey := "album:" + id + ":" + strings.ToLower(name) + ":" + strings.ToLower(singer)
+	cacheKey := "album:" + src + ":" + id + ":" + strings.ToLower(name) + ":" + strings.ToLower(singer)
 	if cached, ok := p.getDiscoverCache(cacheKey); ok {
 		writePWAJSON(w, http.StatusOK, cached)
 		return
 	}
-	if id == "" {
-		resolved, err := lxgo.SearchWYAlbumID(r.Context(), name, singer)
-		if err != nil {
-			writePWAError(w, http.StatusNotFound, err.Error())
-			return
+	var (
+		payload map[string]any
+		lastErr error
+	)
+	if id != "" {
+		primary := src
+		if primary != "tx" && primary != "kw" && primary != "wy" {
+			primary = "wy"
 		}
-		id = resolved
+		payload, lastErr = fetchAlbumBySource(r.Context(), primary, id, name, singer)
 	}
-	detail, err := lxgo.FetchWYAlbumDetail(r.Context(), id)
-	if err != nil {
-		writePWAError(w, http.StatusBadGateway, err.Error())
+	if payload == nil && name != "" {
+		for _, cand := range entitySourceOrder(src) {
+			if id != "" && cand == src {
+				continue
+			}
+			res, err := fetchAlbumBySource(r.Context(), cand, "", name, singer)
+			if err == nil && res != nil {
+				payload = res
+				break
+			}
+			lastErr = err
+		}
+	}
+	if payload == nil {
+		msg := "未找到专辑信息"
+		if lastErr != nil {
+			msg = lastErr.Error()
+		}
+		writePWAError(w, http.StatusNotFound, msg)
 		return
-	}
-	payload := map[string]any{
-		"album": map[string]any{
-			"id":           detail.ID,
-			"name":         detail.Name,
-			"artist_id":    detail.ArtistID,
-			"artist_name":  detail.ArtistName,
-			"cover_url":    detail.CoverURL,
-			"description":  detail.Description,
-			"publish_year": detail.PublishYear,
-		},
-		"tracks": wyTracksToHub(detail.Tracks),
 	}
 	p.setDiscoverCache(cacheKey, payload)
 	writePWAJSON(w, http.StatusOK, payload)
@@ -1100,6 +1296,7 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 			"local":     []HubTrack{},
 			"online":    []HubTrack{},
 			"playlists": []lxgo.WYDiscoverItem{},
+			"albums":    []lxgo.EntityAlbumSummary{},
 		})
 		return
 	}
@@ -1114,9 +1311,11 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 		online    []HubTrack
 		onlineErr error
 		playlists []lxgo.WYDiscoverItem
+		txAlbums  []lxgo.EntityAlbumSummary
+		kwAlbums  []lxgo.EntityAlbumSummary
 		wg        sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		raw, err := mod.SearchOnlineTracks(r.Context(), q, 20)
@@ -1130,16 +1329,30 @@ func (p *pwaServer) handleSearch(w http.ResponseWriter, r *http.Request, _ *HubU
 			playlistTotal = total
 		}
 	}()
+	go func() {
+		defer wg.Done()
+		if als, err := lxgo.SearchTXAlbums(r.Context(), q, 6); err == nil {
+			txAlbums = als
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if als, err := lxgo.SearchKWAlbums(r.Context(), q, 6); err == nil {
+			kwAlbums = als
+		}
+	}()
 	wg.Wait()
 
 	if playlists == nil {
 		playlists = []lxgo.WYDiscoverItem{}
 	}
+	albums := mergeSearchAlbums(txAlbums, kwAlbums, 10)
 	resp := map[string]any{
-		"local":     local,
-		"online":    online,
-		"playlists": playlists,
+		"local":          local,
+		"online":         online,
+		"playlists":      playlists,
 		"playlist_total": playlistTotal,
+		"albums":         albums,
 	}
 	if onlineErr != nil {
 		resp["online_error"] = onlineErr.Error()
@@ -1999,6 +2212,58 @@ func wyTracksToHub(in []lxgo.WYTrack) []HubTrack {
 	return out
 }
 
+func entityTracksToHub(in []lxgo.EntityTrack) []HubTrack {
+	out := make([]HubTrack, 0, len(in))
+	for _, t := range in {
+		src := t.Source
+		if src == "" {
+			src = "wy"
+		}
+		out = append(out, HubTrack{
+			TrackKey:   "lx:" + src + ":" + t.ID,
+			Source:     src,
+			SourceID:   t.ID,
+			Name:       t.Name,
+			Singer:     t.Singer,
+			ArtistID:   t.ArtistID,
+			Album:      t.Album,
+			AlbumID:    t.AlbumID,
+			DurationMs: t.DurationMs,
+			PicURL:     t.PicURL,
+		})
+	}
+	return out
+}
+
+func mergeSearchAlbums(txList, kwList []lxgo.EntityAlbumSummary, limit int) []lxgo.EntityAlbumSummary {
+	out := make([]lxgo.EntityAlbumSummary, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	add := func(a lxgo.EntityAlbumSummary) {
+		if len(out) >= limit || strings.TrimSpace(a.Name) == "" {
+			return
+		}
+		k := strings.ToLower(strings.TrimSpace(a.Name)) + "|" + strings.ToLower(strings.TrimSpace(a.ArtistName))
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, a)
+	}
+	maxLen := len(txList)
+	if len(kwList) > maxLen {
+		maxLen = len(kwList)
+	}
+	for i := 0; i < maxLen && len(out) < limit; i++ {
+		if i < len(txList) {
+			add(txList[i])
+		}
+		if i < len(kwList) {
+			add(kwList[i])
+		}
+	}
+	return out
+}
+
 func bridgeToHubTracks(in []music.BridgeTrack) []HubTrack {
 	out := make([]HubTrack, 0, len(in))
 	for _, t := range in {
@@ -2008,7 +2273,9 @@ func bridgeToHubTracks(in []music.BridgeTrack) []HubTrack {
 			SourceID:   t.SourceID,
 			Name:       t.Name,
 			Singer:     t.Singer,
+			ArtistID:   t.ArtistID,
 			Album:      t.Album,
+			AlbumID:    t.AlbumID,
 			DurationMs: t.DurationMs,
 			PicURL:     t.PicURL,
 			LocalPath:  t.LocalPath,
@@ -2027,7 +2294,9 @@ func hubToBridgeTracks(in []HubTrack) []music.BridgeTrack {
 			SourceID:   nt.SourceID,
 			Name:       nt.Name,
 			Singer:     nt.Singer,
+			ArtistID:   nt.ArtistID,
 			Album:      nt.Album,
+			AlbumID:    nt.AlbumID,
 			DurationMs: nt.DurationMs,
 			PicURL:     nt.PicURL,
 			LocalPath:  nt.LocalPath,

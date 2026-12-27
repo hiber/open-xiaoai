@@ -14,7 +14,9 @@ type BridgeTrack struct {
 	SourceID   string `json:"source_id,omitempty"`
 	Name       string `json:"name"`
 	Singer     string `json:"singer"`
+	ArtistID   string `json:"artist_id,omitempty"`
 	Album      string `json:"album,omitempty"`
+	AlbumID    string `json:"album_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	PicURL     string `json:"pic_url,omitempty"`
 	LocalPath  string `json:"local_path,omitempty"`
@@ -88,7 +90,9 @@ func (m *Module) SearchOnlineTracks(ctx context.Context, keyword string, limit i
 			SourceID:   id,
 			Name:       name,
 			Singer:     singer,
+			ArtistID:   stringField(s, "artistId"),
 			Album:      stringField(s, "albumName"),
+			AlbumID:    firstNonEmptyStr(stringField(s, "albumId"), stringField(s, "albumMid")),
 			DurationMs: parseIntervalMs(stringField(s, "interval")),
 			PicURL:     stringField(s, "img"),
 		})

@@ -149,9 +149,11 @@ func searchWY(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 				Name    string `json:"name"`
 				Dur     int    `json:"duration"`
 				Artists []struct {
+					ID   int64  `json:"id"`
 					Name string `json:"name"`
 				} `json:"artists"`
 				Album struct {
+					ID   int64  `json:"id"`
 					Name string `json:"name"`
 				} `json:"album"`
 			} `json:"songs"`
@@ -165,12 +167,21 @@ func searchWY(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 	out := make([]map[string]any, 0, len(resp.Result.Songs))
 	for _, s := range resp.Result.Songs {
 		names := make([]string, 0, len(s.Artists))
+		var artistID string
 		for _, a := range s.Artists {
 			names = append(names, a.Name)
+			if artistID == "" && a.ID > 0 {
+				artistID = strconv.FormatInt(a.ID, 10)
+			}
+		}
+		var albumID string
+		if s.Album.ID > 0 {
+			albumID = strconv.FormatInt(s.Album.ID, 10)
 		}
 		id := strconv.FormatInt(s.ID, 10)
 		out = append(out, map[string]any{
 			"name": s.Name, "singer": strings.Join(names, "、"), "albumName": s.Album.Name,
+			"artistId": artistID, "albumId": albumID,
 			"source": "wy", "id": id, "songmid": id, "interval": fmtInterval(s.Dur / 1000),
 			"meta": map[string]any{"wy": map[string]any{"id": id, "url_id": id, "lyric_id": id}},
 		})
@@ -199,6 +210,7 @@ func searchTX(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 							Name     string `json:"name"`
 							Interval int    `json:"interval"`
 							Singer   []struct {
+								Mid  string `json:"mid"`
 								Name string `json:"name"`
 							} `json:"singer"`
 							Album struct {
@@ -222,14 +234,20 @@ func searchTX(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 	var out []map[string]any
 	for _, s := range resp.Req.Data.Body.Song.List {
 		names := make([]string, 0, len(s.Singer))
+		var artistMid string
 		for _, a := range s.Singer {
 			names = append(names, a.Name)
+			if artistMid == "" && strings.TrimSpace(a.Mid) != "" {
+				artistMid = strings.TrimSpace(a.Mid)
+			}
 		}
 		songID := strconv.FormatInt(s.ID, 10)
+		albumMid := strings.TrimSpace(s.Album.Mid)
 		out = append(out, map[string]any{
 			"name": s.Name, "singer": strings.Join(names, "、"), "albumName": s.Album.Name,
+			"artistId": artistMid, "albumId": albumMid, "img": txAlbumCoverURL(albumMid),
 			"source": "tx", "id": s.Mid, "songmid": s.Mid, "songId": songID, "strMediaMid": s.File.MediaMid,
-			"albumMid": s.Album.Mid, "interval": fmtInterval(s.Interval),
+			"albumMid": albumMid, "interval": fmtInterval(s.Interval),
 			"meta": map[string]any{"tx": map[string]any{"id": s.Mid, "songId": songID}},
 		})
 	}
@@ -254,7 +272,9 @@ func searchKW(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 			RID      string `json:"MUSICRID"`
 			Name     string `json:"SONGNAME"`
 			Artist   string `json:"ARTIST"`
+			ArtistID string `json:"ARTISTID"`
 			Album    string `json:"ALBUM"`
+			AlbumID  string `json:"ALBUMID"`
 			Duration string `json:"DURATION"`
 			Pic      string `json:"web_albumpic_short"`
 		} `json:"abslist"`
@@ -272,7 +292,9 @@ func searchKW(ctx context.Context, kw string, limit int) ([]map[string]any, erro
 		dur, _ := strconv.Atoi(s.Duration)
 		out = append(out, map[string]any{
 			"name": cleanText(s.Name), "singer": strings.ReplaceAll(cleanText(s.Artist), "&", "、"),
-			"albumName": cleanText(s.Album), "source": "kw", "id": mid, "songmid": mid,
+			"albumName": cleanText(s.Album), "artistId": strings.TrimSpace(s.ArtistID), "albumId": strings.TrimSpace(s.AlbumID),
+			"img": normalizeKWCover(s.Pic, "albumcover"),
+			"source": "kw", "id": mid, "songmid": mid,
 			"interval": fmtInterval(dur),
 			"meta":     map[string]any{"kw": map[string]any{"id": mid}},
 		})

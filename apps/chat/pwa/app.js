@@ -361,19 +361,31 @@
     }
   }
 
-  function buildMetaLinksHTML(singer, album) {
+  function sourceLabel(src) {
+    const s = String(src || '').toLowerCase();
+    if (s === 'tx') return 'QQ音乐';
+    if (s === 'kw') return '酷我';
+    if (s === 'wy') return '网易云';
+    return s ? s.toUpperCase() : '音乐';
+  }
+
+  function buildMetaLinksHTML(singer, album, source, artistId, albumId) {
     const parts = [];
+    const src = String(source || '').toLowerCase();
+    const srcAttr = src ? ` data-source="${esc(src)}"` : '';
     const s = String(singer || '').trim();
     if (s && s !== '未知歌手') {
       const artists = s.split(/\s*[\/、]\s*/).filter(Boolean);
-      const artHtml = artists.map((a) => `<span class="meta-link" data-artist="${esc(a)}">${esc(a)}</span>`).join(' / ');
+      const singleArtId = (artists.length === 1 && artistId) ? ` data-artist-id="${esc(artistId)}"` : '';
+      const artHtml = artists.map((a) => `<span class="meta-link" data-artist="${esc(a)}"${singleArtId}${srcAttr}>${esc(a)}</span>`).join(' / ');
       parts.push(artHtml);
     } else {
       parts.push('未知歌手');
     }
     const al = String(album || '').trim();
     if (al) {
-      parts.push(`<span class="meta-link" data-album="${esc(al)}" data-singer="${esc(s)}">${esc(al)}</span>`);
+      const alIdAttr = albumId ? ` data-album-id="${esc(albumId)}"` : '';
+      parts.push(`<span class="meta-link" data-album="${esc(al)}" data-singer="${esc(s)}"${alIdAttr}${srcAttr}>${esc(al)}</span>`);
     }
     return parts.join(' · ');
   }
@@ -386,10 +398,11 @@
         ev.stopPropagation();
         if (closePlayer) $('player-modal').classList.add('hidden');
         const el = links[i];
+        const src = el.dataset.source || '';
         if (el.dataset.artist) {
-          openArtistPage(el.dataset.artistId || '', el.dataset.artist);
+          openArtistPage(el.dataset.artistId || '', el.dataset.artist, src);
         } else if (el.dataset.album) {
-          openAlbumPage(el.dataset.albumId || '', el.dataset.album, el.dataset.singer || '');
+          openAlbumPage(el.dataset.albumId || '', el.dataset.album, el.dataset.singer || '', src);
         }
       };
     }
@@ -426,30 +439,32 @@
     renderEntityEntry(entry);
   }
 
-  function openArtistPage(id, name) {
+  function openArtistPage(id, name, source) {
     if (!id && !name) return;
-    pushEntityEntry({ type: 'artist', id: String(id || ''), name: String(name || '') });
+    pushEntityEntry({ type: 'artist', id: String(id || ''), name: String(name || ''), source: String(source || '') });
   }
 
-  function openAlbumPage(id, name, singer) {
+  function openAlbumPage(id, name, singer, source) {
     if (!id && !name) return;
-    pushEntityEntry({ type: 'album', id: String(id || ''), name: String(name || ''), singer: String(singer || '') });
+    pushEntityEntry({ type: 'album', id: String(id || ''), name: String(name || ''), singer: String(singer || ''), source: String(source || '') });
   }
 
   async function renderEntityEntry(entry) {
     const view = $('entity-view');
     const backText = state.entityStack.length > 1 ? '← 上一页' : '← 返回';
     $('page-title').textContent = entry.name || (entry.type === 'artist' ? '歌手' : '专辑');
-    view.innerHTML = `<div class="section-head"><button type="button" class="btn small" id="btn-entity-back">${backText}</button></div><div class="card muted small">正在加载${entry.type === 'artist' ? '歌手' : '专辑'}信息...</div>`;
+    view.innerHTML = `<div class="section-head"><button type="button" class="btn small" id="btn-entity-back">${backText}</button></div><div class="card muted small">正在加载${entry.type === 'artist' ? '作者/歌手' : '专辑'}信息...</div>`;
     $('btn-entity-back').onclick = popEntityView;
 
     try {
       if (entry.type === 'artist') {
         const q = new URLSearchParams();
+        if (entry.source) q.set('source', entry.source);
         if (entry.id) q.set('id', entry.id);
         if (entry.name) q.set('name', entry.name);
         const d = await api('/api/v1/artist?' + q.toString());
         const art = d.artist || {};
+        const artSrc = art.source || entry.source || 'wy';
         const albums = d.albums || [];
         const tracks = d.tracks || [];
         $('page-title').textContent = art.name || entry.name || '歌手';
@@ -457,7 +472,7 @@
 
         const head = document.createElement('div');
         head.className = 'section-head';
-        head.innerHTML = `<button type="button" class="btn small" id="btn-entity-back">${backText}</button><span class="muted small">热门 ${tracks.length} 首 · 专辑 ${albums.length} 张</span>`;
+        head.innerHTML = `<button type="button" class="btn small" id="btn-entity-back">${backText}</button><span class="muted small"><span class="badge">${esc(sourceLabel(artSrc))}</span> 热门 ${tracks.length} 首 · 专辑 ${albums.length} 张</span>`;
         view.appendChild(head);
         $('btn-entity-back').onclick = popEntityView;
 
@@ -467,7 +482,7 @@
           <img class="detail-cover artist-avatar" src="${esc(normalizeCover(art.avatar_url))}" alt="" />
           <div class="detail-info">
             <div class="detail-title">${esc(art.name || entry.name)}</div>
-            <div class="muted small">${esc((art.brief_desc || '网易云音乐歌手').slice(0, 80))}</div>
+            <div class="muted small">${esc((art.brief_desc || (sourceLabel(artSrc) + ' 作者/歌手')).slice(0, 80))}</div>
           </div>
         `;
         view.appendChild(hero);
@@ -490,7 +505,7 @@
               </div>
               <div class="card-title">${esc(al.name)}</div>
             `;
-            card.onclick = () => openAlbumPage(al.id, al.name, art.name || entry.name);
+            card.onclick = () => openAlbumPage(al.id, al.name, art.name || entry.name, al.source || artSrc);
             alScroll.appendChild(card);
           });
           view.appendChild(alScroll);
@@ -499,31 +514,33 @@
         const hSongs = document.createElement('div');
         hSongs.className = 'section-head';
         hSongs.style.marginTop = '14px';
-        hSongs.innerHTML = `<h2>热门歌曲 (${tracks.length})</h2>`;
+        hSongs.innerHTML = `<h2>热门作品 (${tracks.length})</h2>`;
         view.appendChild(hSongs);
-        if (tracks.length) view.appendChild(makePlayAllBar(tracks, `好的，播放${art.name || entry.name}的热门歌曲`));
+        if (tracks.length) view.appendChild(makePlayAllBar(tracks, `好的，播放${art.name || entry.name}的作品`));
         const listBox = document.createElement('div');
         view.appendChild(listBox);
         renderTracks(listBox, tracks);
       } else {
         const q = new URLSearchParams();
+        if (entry.source) q.set('source', entry.source);
         if (entry.id) q.set('id', entry.id);
         if (entry.name) q.set('name', entry.name);
         if (entry.singer) q.set('singer', entry.singer);
         const d = await api('/api/v1/album?' + q.toString());
         const al = d.album || {};
+        const alSrc = al.source || entry.source || 'wy';
         const tracks = d.tracks || [];
         $('page-title').textContent = al.name || entry.name || '专辑';
         view.innerHTML = '';
 
         const head = document.createElement('div');
         head.className = 'section-head';
-        head.innerHTML = `<button type="button" class="btn small" id="btn-entity-back">${backText}</button><span class="muted small">共 ${tracks.length} 首${al.publish_year ? ' · ' + al.publish_year : ''}</span>`;
+        head.innerHTML = `<button type="button" class="btn small" id="btn-entity-back">${backText}</button><span class="muted small"><span class="badge">${esc(sourceLabel(alSrc))}</span> 共 ${tracks.length} 集/首${al.publish_year ? ' · ' + al.publish_year : ''}</span>`;
         view.appendChild(head);
         $('btn-entity-back').onclick = popEntityView;
 
         const artistLink = al.artist_name
-          ? `<span class="meta-link" data-artist="${esc(al.artist_name)}" data-artist-id="${esc(al.artist_id || '')}">${esc(al.artist_name)}</span>`
+          ? `<span class="meta-link" data-artist="${esc(al.artist_name)}" data-artist-id="${esc(al.artist_id || '')}" data-source="${esc(alSrc)}">${esc(al.artist_name)}</span>`
           : '';
         const hero = document.createElement('div');
         hero.className = 'detail-hero';
@@ -555,7 +572,7 @@
     $('player-cover').src = cover;
     $('player-song-name').textContent = t.name || '未播放';
     const subEl = $('player-song-sub');
-    subEl.innerHTML = buildMetaLinksHTML(t.singer, t.album);
+    subEl.innerHTML = buildMetaLinksHTML(t.singer, t.album, t.source, t.artist_id, t.album_id);
     bindMetaLinks(subEl, true);
     updateMediaSession(t);
   }
@@ -761,7 +778,7 @@
         <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
         <div class="track-meta">
           <div class="track-name">${esc(t.name)}</div>
-          <div class="track-sub">${buildMetaLinksHTML(t.singer, t.album)} <span class="badge">${esc(t.source || 'lx')}</span></div>
+          <div class="track-sub">${buildMetaLinksHTML(t.singer, t.album, t.source, t.artist_id, t.album_id)} <span class="badge">${esc(t.source || 'lx')}</span></div>
         </div>
         <div class="track-actions">
           <button class="icon-btn primary" data-act="play" title="从此处播放列表">▶️</button>
@@ -1100,6 +1117,30 @@
         box.appendChild(plScroll);
       }
 
+      if (d.albums && d.albums.length) {
+        const hAl = document.createElement('h3');
+        hAl.textContent = `相关专辑 (${d.albums.length})`;
+        box.appendChild(hAl);
+        const alScroll = document.createElement('div');
+        alScroll.className = 'h-scroll';
+        d.albums.forEach((al) => {
+          const card = document.createElement('div');
+          card.className = 'chart-card';
+          const pill = sourceLabel(al.source) + (al.publish_year ? ' · ' + al.publish_year : '');
+          card.innerHTML = `
+            <div class="cover-wrap">
+              <img src="${esc(normalizeCover(al.cover_url))}" loading="lazy" alt="" />
+              <span class="cover-pill">${esc(pill)}</span>
+            </div>
+            <div class="card-title">${esc(al.name)}</div>
+            ${al.artist_name ? `<div class="card-sub">${esc(al.artist_name)}</div>` : ''}
+          `;
+          card.onclick = () => openAlbumPage(al.id, al.name, al.artist_name || '', al.source || '');
+          alScroll.appendChild(card);
+        });
+        box.appendChild(alScroll);
+      }
+
       const combined = [...(d.local || []), ...(d.online || [])];
       if (combined.length) {
         box.appendChild(makePlayAllBar(combined, `好的，播放${q}搜索结果`));
@@ -1318,7 +1359,7 @@
           <img class="track-cover" src="${esc(cover)}" loading="lazy" alt="" />
           <div class="track-meta">
             <div class="track-name">${esc(t.name)}</div>
-            <div class="track-sub">${buildMetaLinksHTML(t.singer, t.album)} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
+            <div class="track-sub">${buildMetaLinksHTML(t.singer, t.album, t.source, t.artist_id, t.album_id)} · ${dev} · ${esc((it.played_at || '').slice(5, 16).replace('T', ' '))}</div>
           </div>
           <div class="track-actions">
             <button class="icon-btn primary" data-act="play">▶️</button>
