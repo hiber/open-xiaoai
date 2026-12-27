@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // WYPlaylistSummary 网易云用户歌单摘要。
@@ -495,6 +497,281 @@ func SearchWYSongMeta(ctx context.Context, name, singer string) (songID, picURL 
 	}
 	t := convertWYTrack(s)
 	return strconv.FormatInt(s.ID, 10), normalizeWYCover(t.PicURL), nil
+}
+
+// WYAlbumSummary 歌手页中的专辑摘要卡片。
+type WYAlbumSummary struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ArtistName  string `json:"artist_name,omitempty"`
+	CoverURL    string `json:"cover_url"`
+	PublishYear string `json:"publish_year,omitempty"`
+	Size        int    `json:"size"`
+}
+
+// WYArtistDetail 网易云歌手详情（资料 + 热门单曲 + 专辑列表）。
+type WYArtistDetail struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	AvatarURL string           `json:"avatar_url"`
+	BriefDesc string           `json:"brief_desc,omitempty"`
+	HotSongs  []WYTrack        `json:"hot_songs"`
+	Albums    []WYAlbumSummary `json:"albums"`
+}
+
+// WYAlbumDetail 网易云专辑详情（资料 + 完整曲目表）。
+type WYAlbumDetail struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	ArtistID    string    `json:"artist_id,omitempty"`
+	ArtistName  string    `json:"artist_name,omitempty"`
+	CoverURL    string    `json:"cover_url"`
+	Description string    `json:"description,omitempty"`
+	PublishYear string    `json:"publish_year,omitempty"`
+	Tracks      []WYTrack `json:"tracks"`
+}
+
+func formatWYYear(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).Format("2006")
+}
+
+// SearchWYArtistID 按歌手名称搜索网易云歌手 ID。
+func SearchWYArtistID(ctx context.Context, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("缺少歌手名称")
+	}
+	u := fmt.Sprintf("https://music.163.com/api/cloudsearch/pc?s=%s&type=100&limit=5&offset=0", url.QueryEscape(name))
+	var resp struct {
+		Code   int `json:"code"`
+		Result struct {
+			Artists []struct {
+				ID   int64  `json:"id"`
+				Name string `json:"name"`
+			} `json:"artists"`
+		} `json:"result"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return "", fmt.Errorf("搜索歌手失败: %w", err)
+	}
+	if resp.Code != 200 || len(resp.Result.Artists) == 0 {
+		return "", fmt.Errorf("未找到歌手「%s」", name)
+	}
+	for _, a := range resp.Result.Artists {
+		if strings.EqualFold(strings.TrimSpace(a.Name), name) && a.ID > 0 {
+			return strconv.FormatInt(a.ID, 10), nil
+		}
+	}
+	if resp.Result.Artists[0].ID > 0 {
+		return strconv.FormatInt(resp.Result.Artists[0].ID, 10), nil
+	}
+	return "", fmt.Errorf("未找到歌手「%s」", name)
+}
+
+// FetchWYArtistDetail 并发拉取网易云歌手详情、热门 50 首单曲与专辑列表。
+func FetchWYArtistDetail(ctx context.Context, artistID string) (*WYArtistDetail, error) {
+	artistID = strings.TrimSpace(artistID)
+	if artistID == "" {
+		return nil, fmt.Errorf("缺少歌手 ID")
+	}
+	var (
+		detailErr error
+		out       = &WYArtistDetail{
+			ID:       artistID,
+			HotSongs: []WYTrack{},
+			Albums:   []WYAlbumSummary{},
+		}
+		wg sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		u := fmt.Sprintf("https://music.163.com/api/v1/artist/%s", url.PathEscape(artistID))
+		var resp struct {
+			Code   int `json:"code"`
+			Artist struct {
+				ID        int64  `json:"id"`
+				Name      string `json:"name"`
+				PicURL    string `json:"picUrl"`
+				Img1v1URL string `json:"img1v1Url"`
+				BriefDesc string `json:"briefDesc"`
+			} `json:"artist"`
+			HotSongs []wyRawTrack `json:"hotSongs"`
+		}
+		if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+			detailErr = fmt.Errorf("获取歌手信息失败: %w", err)
+			return
+		}
+		if resp.Code != 200 {
+			detailErr = fmt.Errorf("获取歌手信息返回异常: %d", resp.Code)
+			return
+		}
+		out.Name = strings.TrimSpace(resp.Artist.Name)
+		avatar := normalizeWYCover(resp.Artist.PicURL)
+		if avatar == "" {
+			avatar = normalizeWYCover(resp.Artist.Img1v1URL)
+		}
+		out.AvatarURL = avatar
+		out.BriefDesc = strings.TrimSpace(resp.Artist.BriefDesc)
+		songs := make([]WYTrack, 0, len(resp.HotSongs))
+		for _, s := range resp.HotSongs {
+			if s.ID == 0 {
+				continue
+			}
+			t := convertWYTrack(s)
+			t.PicURL = normalizeWYCover(t.PicURL)
+			if t.Name != "" {
+				songs = append(songs, t)
+			}
+		}
+		out.HotSongs = songs
+	}()
+	go func() {
+		defer wg.Done()
+		u := fmt.Sprintf("https://music.163.com/api/artist/albums/%s?limit=24&offset=0", url.PathEscape(artistID))
+		var resp struct {
+			Code      int `json:"code"`
+			HotAlbums []struct {
+				ID          int64  `json:"id"`
+				Name        string `json:"name"`
+				PicURL      string `json:"picUrl"`
+				PublishTime int64  `json:"publishTime"`
+				Size        int    `json:"size"`
+				Artist      struct {
+					Name string `json:"name"`
+				} `json:"artist"`
+			} `json:"hotAlbums"`
+		}
+		if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil || resp.Code != 200 {
+			return
+		}
+		albums := make([]WYAlbumSummary, 0, len(resp.HotAlbums))
+		for _, a := range resp.HotAlbums {
+			if a.ID == 0 || strings.TrimSpace(a.Name) == "" {
+				continue
+			}
+			albums = append(albums, WYAlbumSummary{
+				ID:          strconv.FormatInt(a.ID, 10),
+				Name:        strings.TrimSpace(a.Name),
+				ArtistName:  strings.TrimSpace(a.Artist.Name),
+				CoverURL:    normalizeWYCover(a.PicURL),
+				PublishYear: formatWYYear(a.PublishTime),
+				Size:        a.Size,
+			})
+		}
+		out.Albums = albums
+	}()
+	wg.Wait()
+	if detailErr != nil {
+		return nil, detailErr
+	}
+	return out, nil
+}
+
+// SearchWYAlbumID 按专辑名（与可选歌手名）搜索网易云专辑 ID。
+func SearchWYAlbumID(ctx context.Context, albumName, singer string) (string, error) {
+	albumName = strings.TrimSpace(albumName)
+	singer = strings.TrimSpace(singer)
+	if albumName == "" {
+		return "", fmt.Errorf("缺少专辑名称")
+	}
+	q := albumName
+	if singer != "" {
+		q = albumName + " " + singer
+	}
+	u := fmt.Sprintf("https://music.163.com/api/cloudsearch/pc?s=%s&type=10&limit=5&offset=0", url.QueryEscape(q))
+	var resp struct {
+		Code   int `json:"code"`
+		Result struct {
+			Albums []struct {
+				ID     int64  `json:"id"`
+				Name   string `json:"name"`
+				Artist struct {
+					Name string `json:"name"`
+				} `json:"artist"`
+			} `json:"albums"`
+		} `json:"result"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return "", fmt.Errorf("搜索专辑失败: %w", err)
+	}
+	if resp.Code != 200 || len(resp.Result.Albums) == 0 {
+		return "", fmt.Errorf("未找到专辑「%s」", albumName)
+	}
+	for _, a := range resp.Result.Albums {
+		if strings.EqualFold(strings.TrimSpace(a.Name), albumName) && a.ID > 0 {
+			return strconv.FormatInt(a.ID, 10), nil
+		}
+	}
+	if resp.Result.Albums[0].ID > 0 {
+		return strconv.FormatInt(resp.Result.Albums[0].ID, 10), nil
+	}
+	return "", fmt.Errorf("未找到专辑「%s」", albumName)
+}
+
+// FetchWYAlbumDetail 拉取网易云专辑详情与完整曲目列表。
+func FetchWYAlbumDetail(ctx context.Context, albumID string) (*WYAlbumDetail, error) {
+	albumID = strings.TrimSpace(albumID)
+	if albumID == "" {
+		return nil, fmt.Errorf("缺少专辑 ID")
+	}
+	u := fmt.Sprintf("https://music.163.com/api/v1/album/%s", url.PathEscape(albumID))
+	var resp struct {
+		Code  int `json:"code"`
+		Album struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			PicURL      string `json:"picUrl"`
+			Description string `json:"description"`
+			PublishTime int64  `json:"publishTime"`
+			Artist      struct {
+				ID   int64  `json:"id"`
+				Name string `json:"name"`
+			} `json:"artist"`
+		} `json:"album"`
+		Songs []wyRawTrack `json:"songs"`
+	}
+	if err := nativeDo(ctx, "GET", u, nil, wyHeaders(""), &resp); err != nil {
+		return nil, fmt.Errorf("获取专辑详情失败: %w", err)
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("获取专辑详情返回异常: %d", resp.Code)
+	}
+	cover := normalizeWYCover(resp.Album.PicURL)
+	tracks := make([]WYTrack, 0, len(resp.Songs))
+	for _, s := range resp.Songs {
+		if s.ID == 0 {
+			continue
+		}
+		t := convertWYTrack(s)
+		t.PicURL = normalizeWYCover(t.PicURL)
+		if t.PicURL == "" {
+			t.PicURL = cover
+		}
+		if t.Album == "" {
+			t.Album = strings.TrimSpace(resp.Album.Name)
+		}
+		if t.Name != "" {
+			tracks = append(tracks, t)
+		}
+	}
+	var artID string
+	if resp.Album.Artist.ID > 0 {
+		artID = strconv.FormatInt(resp.Album.Artist.ID, 10)
+	}
+	return &WYAlbumDetail{
+		ID:          albumID,
+		Name:        strings.TrimSpace(resp.Album.Name),
+		ArtistID:    artID,
+		ArtistName:  strings.TrimSpace(resp.Album.Artist.Name),
+		CoverURL:    cover,
+		Description: strings.TrimSpace(resp.Album.Description),
+		PublishYear: formatWYYear(resp.Album.PublishTime),
+		Tracks:      tracks,
+	}, nil
 }
 
 func fetchWYSongDetailsBatch(ctx context.Context, ids []int64, cookie string) ([]WYTrack, error) {

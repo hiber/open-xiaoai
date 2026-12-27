@@ -405,6 +405,12 @@ main {
 .import-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .login-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
 .clickable { cursor: pointer; text-decoration: underline dotted; }
+.meta-link {
+  color: inherit; cursor: pointer; border-bottom: 1px dotted rgba(255,255,255,.28);
+  padding-bottom: 1px;
+}
+.meta-link:hover, .meta-link:active { color: var(--accent); border-bottom-color: var(--accent); }
+.artist-avatar { border-radius: 999px !important; }
 .more-card { display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .more-card .more-inner {
   width: 100%; height: 128px; display: flex; align-items: center; justify-content: center;

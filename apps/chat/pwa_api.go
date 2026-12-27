@@ -104,9 +104,11 @@ func (p *pwaServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/admin/users", p.withAdmin(p.handleAdminUsers))
 	mux.HandleFunc("/api/v1/admin/users/", p.withAdmin(p.handleAdminUserSub))
 
-	// 发现页（官方榜单 + 精选歌单 + 歌单曲目预览）
+	// 发现页（官方榜单 + 精选歌单 + 歌单曲目预览 + 歌手/专辑详情）
 	mux.HandleFunc("/api/v1/discover", p.withAuth(p.handleDiscover))
 	mux.HandleFunc("/api/v1/discover/playlist/", p.withAuth(p.handleDiscoverPlaylist))
+	mux.HandleFunc("/api/v1/artist", p.withAuth(p.handleArtist))
+	mux.HandleFunc("/api/v1/album", p.withAuth(p.handleAlbum))
 
 	// 搜索与本地曲库
 	mux.HandleFunc("/api/v1/search", p.withAuth(p.handleSearch))
@@ -993,6 +995,95 @@ func (p *pwaServer) handleDiscoverPlaylist(w http.ResponseWriter, r *http.Reques
 			"cover_url":   detail.CoverImgURL,
 			"track_count": detail.TrackCount,
 			"source_type": "wy",
+		},
+		"tracks": wyTracksToHub(detail.Tracks),
+	}
+	p.setDiscoverCache(cacheKey, payload)
+	writePWAJSON(w, http.StatusOK, payload)
+}
+
+func (p *pwaServer) handleArtist(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if id == "" && name == "" {
+		writePWAError(w, http.StatusBadRequest, "缺少歌手 ID 或名称")
+		return
+	}
+	cacheKey := "artist:" + id + ":" + strings.ToLower(name)
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+	if id == "" {
+		resolved, err := lxgo.SearchWYArtistID(r.Context(), name)
+		if err != nil {
+			writePWAError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		id = resolved
+	}
+	detail, err := lxgo.FetchWYArtistDetail(r.Context(), id)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	payload := map[string]any{
+		"artist": map[string]any{
+			"id":         detail.ID,
+			"name":       detail.Name,
+			"avatar_url": detail.AvatarURL,
+			"brief_desc": detail.BriefDesc,
+		},
+		"albums": detail.Albums,
+		"tracks": wyTracksToHub(detail.HotSongs),
+	}
+	p.setDiscoverCache(cacheKey, payload)
+	writePWAJSON(w, http.StatusOK, payload)
+}
+
+func (p *pwaServer) handleAlbum(w http.ResponseWriter, r *http.Request, _ *HubUser) {
+	if r.Method != http.MethodGet {
+		writePWAError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	singer := strings.TrimSpace(r.URL.Query().Get("singer"))
+	if id == "" && name == "" {
+		writePWAError(w, http.StatusBadRequest, "缺少专辑 ID 或名称")
+		return
+	}
+	cacheKey := "album:" + id + ":" + strings.ToLower(name) + ":" + strings.ToLower(singer)
+	if cached, ok := p.getDiscoverCache(cacheKey); ok {
+		writePWAJSON(w, http.StatusOK, cached)
+		return
+	}
+	if id == "" {
+		resolved, err := lxgo.SearchWYAlbumID(r.Context(), name, singer)
+		if err != nil {
+			writePWAError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		id = resolved
+	}
+	detail, err := lxgo.FetchWYAlbumDetail(r.Context(), id)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	payload := map[string]any{
+		"album": map[string]any{
+			"id":           detail.ID,
+			"name":         detail.Name,
+			"artist_id":    detail.ArtistID,
+			"artist_name":  detail.ArtistName,
+			"cover_url":    detail.CoverURL,
+			"description":  detail.Description,
+			"publish_year": detail.PublishYear,
 		},
 		"tracks": wyTracksToHub(detail.Tracks),
 	}
