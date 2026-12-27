@@ -176,7 +176,7 @@ func SearchTXAlbums(ctx context.Context, keyword string, limit int) ([]EntityAlb
 		limit = 30
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"comm": map[string]any{"ct": 24, "cv": 10000},
+		"comm": map[string]any{"ct": "19", "cv": "1859", "uin": "0"},
 		"req": map[string]any{
 			"method": "DoSearchForQQMusicDesktop",
 			"module": "music.search.SearchCgiService",
@@ -349,7 +349,7 @@ func SearchTXArtistMid(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("缺少作者名称")
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"comm": map[string]any{"ct": 24, "cv": 10000},
+		"comm": map[string]any{"ct": "19", "cv": "1859", "uin": "0"},
 		"songs": map[string]any{
 			"method": "DoSearchForQQMusicDesktop",
 			"module": "music.search.SearchCgiService",
