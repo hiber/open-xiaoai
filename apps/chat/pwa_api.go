@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -1962,21 +1963,64 @@ func (p *pwaServer) handleStream(w http.ResponseWriter, r *http.Request, u *HubU
 		writePWAError(w, http.StatusBadGateway, "无效的播放直链")
 		return
 	}
-	// HTTPS 页面下对已知支持 HTTPS 的音乐 CDN（如网易云 *.music.126.net）自动升级，避免 iOS 10 混合内容中断播放
+	// HTTPS 页面下对已知支持 HTTPS 的音乐 CDN 自动升级，避免 Safari / iOS 混合内容拦截
 	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	if isHTTPS && strings.EqualFold(parsedURL.Scheme, "http") && strings.HasSuffix(strings.ToLower(parsedURL.Hostname()), ".music.126.net") {
+	if isHTTPS && strings.EqualFold(parsedURL.Scheme, "http") && supportsHTTPSAudioHost(parsedURL.Hostname()) {
 		parsedURL.Scheme = "https"
 		directURL = parsedURL.String()
 	}
-	p.recordAndScrobble(u.ID, "pwa", HubTrack{
-		TrackKey: trackKey,
-		Source:   source,
-		SourceID: sourceID,
-		Name:     name,
-		Singer:   singer,
-	})
+	if r.Header.Get("Range") == "" || strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+		p.recordAndScrobble(u.ID, "pwa", HubTrack{
+			TrackKey: trackKey,
+			Source:   source,
+			SourceID: sourceID,
+			Name:     name,
+			Singer:   singer,
+		})
+	}
 	w.Header().Set("Cache-Control", "no-store")
+	// 若仍为纯 HTTP 音频源且当前页面为 HTTPS，则透传代理避免浏览器混合内容阻断
+	if isHTTPS && strings.EqualFold(parsedURL.Scheme, "http") {
+		proxyHTTPStream(w, r, directURL)
+		return
+	}
 	http.Redirect(w, r, directURL, http.StatusFound)
+}
+
+func supportsHTTPSAudioHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, suf := range []string{".music.126.net", ".music.tc.qq.com", ".kuwo.cn", ".sycdn.kuwo.cn"} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func proxyHTTPStream(w http.ResponseWriter, r *http.Request, targetURL string) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, "音频代理请求构造失败")
+		return
+	}
+	if rng := r.Header.Get("Range"); rng != "" {
+		req.Header.Set("Range", rng)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		writePWAError(w, http.StatusBadGateway, "音频代理请求失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(hdr); v != "" {
+			w.Header().Set(hdr, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (p *pwaServer) handleLyric(w http.ResponseWriter, r *http.Request, _ *HubUser) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,46 @@ import (
 	"strings"
 	"time"
 )
+
+// urlLivenessProbeEnabled 控制 ResolveURL 是否对音源返回的直链做快速存活校验（Range: bytes=0-0）。
+// 可过滤掉返回 404/HTML 错误页的失效模板直链，自动回退到下一个音源；单测中可在 TestMain 关闭。
+var urlLivenessProbeEnabled = true
+
+var urlProbeHTTPClient = &http.Client{
+	Timeout: 4 * time.Second,
+}
+
+// probeAudioURL 验证候选播放直链是否真实可用（非 4xx/5xx、非 HTML/JSON 错误页），
+// 并返回跟随重定向后的最终 CDN URL（便于后续 HTTPS 升级与直连播放）。
+func probeAudioURL(ctx context.Context, rawURL string) (string, error) {
+	if !urlLivenessProbeEnabled {
+		return rawURL, nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+	resp, err := urlProbeHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("http %d", resp.StatusCode)
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/html") || strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "text/plain") {
+		return "", fmt.Errorf("non-audio content-type %q", ct)
+	}
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() != "" {
+		return resp.Request.URL.String(), nil
+	}
+	return rawURL, nil
+}
 
 // Source 是一个已加载好的音源脚本：独立的 goja 引擎 + 从脚本头部注释解析出来的名称。
 type Source struct {
@@ -340,7 +381,13 @@ func (r *Registry) ResolveURL(ctx context.Context, platform string, songInfo map
 			lastErr = fmt.Errorf("%s: empty url", src.Name)
 			continue
 		}
-		return u, src.Name, nil
+		finalURL, probeErr := probeAudioURL(ctx, u)
+		if probeErr != nil {
+			log.Printf("⚠️ [lx-go] 音源 %s 返回的直链不可用 (%v)，尝试下一个音源: %s", src.Name, probeErr, u)
+			lastErr = fmt.Errorf("%s: dead url (%v)", src.Name, probeErr)
+			continue
+		}
+		return finalURL, src.Name, nil
 	}
 	if lastErr != nil {
 		return "", "", lastErr

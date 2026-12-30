@@ -1,6 +1,10 @@
 package lxgo
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 )
@@ -98,7 +102,57 @@ func TestSelfTestSourceSkippedWhenNeitherActionSupported(t *testing.T) {
 	}
 }
 
+func TestResolveURLSkipsDead404AndFollowsRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dead":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html>404</html>"))
+		case "/redir":
+			http.Redirect(w, r, "/real.mp3", http.StatusFound)
+		case "/real.mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ID3"))
+		}
+	}))
+	defer srv.Close()
+
+	deadEng := mustEngine(t, "dead-src", fmt.Sprintf(`
+		const { on, send, EVENT_NAMES } = globalThis.lx;
+		on(EVENT_NAMES.request, async () => %q);
+		send(EVENT_NAMES.inited, { sources: { wy: { actions: ['musicUrl'] } } });
+	`, srv.URL+"/dead"))
+	goodEng := mustEngine(t, "good-src", fmt.Sprintf(`
+		const { on, send, EVENT_NAMES } = globalThis.lx;
+		on(EVENT_NAMES.request, async () => %q);
+		send(EVENT_NAMES.inited, { sources: { wy: { actions: ['musicUrl'] } } });
+	`, srv.URL+"/redir"))
+
+	reg := &Registry{Sources: []*Source{
+		{Name: "dead-src", Engine: deadEng},
+		{Name: "good-src", Engine: goodEng},
+	}}
+
+	old := urlLivenessProbeEnabled
+	urlLivenessProbeEnabled = true
+	defer func() { urlLivenessProbeEnabled = old }()
+
+	u, src, err := reg.ResolveURL(context.Background(), "wy", map[string]any{"id": "1"}, "320k")
+	if err != nil {
+		t.Fatalf("ResolveURL failed: %v", err)
+	}
+	if src != "good-src" {
+		t.Fatalf("expected fallback to good-src, got %q", src)
+	}
+	if u != srv.URL+"/real.mp3" {
+		t.Fatalf("expected resolved final url %q, got %q", srv.URL+"/real.mp3", u)
+	}
+}
+
 func TestMain(m *testing.M) {
 	nativeSearchEnabled = false
+	urlLivenessProbeEnabled = false
 	os.Exit(m.Run())
 }
